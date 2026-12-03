@@ -23,6 +23,27 @@ use simd_json::prelude::{ValueAsScalar, ValueObjectAccess};
 use simd_json::OwnedValue;
 use std::collections::HashMap;
 use uuid::Uuid;
+
+#[derive(Deserialize, Debug)]
+pub struct AlertListQuery {
+    limit: Option<usize>,
+}
+
+pub async fn get_alerts(
+    State(state): State<AppState>,
+    Query(params): Query<AlertListQuery>,
+) -> Result<Json<Vec<crate::alerting::AlertInstanceV1>>, AppError> {
+    Ok(Json(
+        crate::alerting::list_firing(&state.redis, params.limit).await?,
+    ))
+}
+
+pub async fn get_alerting_metrics(
+    State(state): State<AppState>,
+) -> Json<crate::alerting::AlertingMetricsSnapshot> {
+    Json(state.immortal_service.alerting.metrics())
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 struct Worker {
     id: Uuid,

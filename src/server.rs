@@ -100,6 +100,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
+pub mod alerting;
 pub mod api;
 pub mod cron;
 pub mod error;
@@ -1532,6 +1533,16 @@ impl Immortal for ImmortalService {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // rustls 0.23 resolves its crypto provider through
+    // `CryptoProvider::get_default_or_install_from_crate_features()`, which panics when the
+    // rustls crate has zero or more than one backend feature enabled. Exactly one is enabled
+    // today (`ring`, via kube -> hyper-rustls), so this works by luck: the first dependency to
+    // pull in `aws-lc-rs` would turn the first TLS handshake into a panic, somewhere deep inside
+    // the Kubernetes client. Installing the provider explicitly pins the choice and turns that
+    // latent panic into a deterministic failure here, before anything builds a TLS config.
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("no rustls crypto provider may be installed before this point");
     dotenv().ok();
     let limits = server_log_limits()
         .map_err(|error| format!("invalid server log configuration: {error}"))?;
@@ -1599,7 +1610,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cron_manager = Arc::new(Mutex::new(CronManager::new(kube_client).await?));
     let (stream_tx, _) = broadcast::channel::<IdentifiableMetrics>(1024);
     let (notification_tx, notification_rx) = broadcast::channel(100);
+    let alerting = alerting::Alerting::start(pool.clone());
     let immortal_service = Arc::new(ImmortalService {
+        alerting,
         cron_manager: Arc::clone(&cron_manager),
         metrics_stream: stream_tx.clone(),
         notification_tx: Arc::new(notification_tx.clone()),

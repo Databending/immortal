@@ -8,6 +8,10 @@ resolver="2"
 
 [dependencies]
 tonic = {version = "0.14.2", features=["zstd"]}
+# Declared only so `main` can install the crypto provider explicitly (see src/server.rs).
+# Features are a strict subset of what kube -> hyper-rustls already enables, so the resolved
+# feature set is unchanged; `aws_lc_rs` is deliberately excluded.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 prost = "0.14.1"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 serde = { version = "1.0", features = ["derive"] }

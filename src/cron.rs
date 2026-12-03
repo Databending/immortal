@@ -169,7 +169,7 @@ impl CronManager {
         Ok(())
     }
     /// Reconcile from desired map (from ConfigMap) to the running scheduler state.
-    async fn reconcile(&mut self, desired: Vec<CronSpec>) -> Result<(), JobSchedulerError> {
+    async fn reconcile(&mut self, desired: Vec<CronSpec>) -> anyhow::Result<()> {
         let desired_filtered: Vec<_> = desired
             .iter()
             .filter(|f| f.status == CronStatus::Running)
@@ -184,12 +184,16 @@ impl CronManager {
                 self.installed2.remove(&key);
             }
         }
+        // This dial must not panic. It runs inside the spawned watcher task, which is *outside*
+        // the `if let Err(e) = ...reconcile()` guard at the call site, so an `.unwrap()` here
+        // killed cron for the life of the process rather than failing one reconcile pass.
+        // Returning an error instead lets the watcher log it and carry on.
+        let immortal_url =
+            std::env::var("IMMORTAL_URL").unwrap_or_else(|_| "http://localhost:10000".to_string());
         let immortal_client: Arc<Mutex<Client>> = Arc::new(Mutex::new(
-            Client::connect(
-                std::env::var("IMMORTAL_URL").unwrap_or("http://localhost:10000".to_string()),
-            )
-            .await
-            .unwrap(),
+            Client::connect(immortal_url.clone()).await.map_err(|error| {
+                anyhow::anyhow!("cron could not reach Immortal at {immortal_url}: {error}")
+            })?,
         ));
         // 2) Add/update desired jobs
         for spec in desired_filtered {

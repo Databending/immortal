@@ -1,3 +1,4 @@
+use crate::alerting::{AlertEventV1, Alerting};
 use crate::cron::CronManager;
 use crate::history::{self, workflow_output_key, History};
 use crate::history::{
@@ -42,6 +43,7 @@ pub struct CallOptions {
 
 #[derive(Debug, Clone)]
 pub struct ImmortalService {
+    pub alerting: Alerting,
     pub redis_pool: bb8::Pool<RedisConnectionManager>,
     pub cron_manager: Arc<Mutex<CronManager>>,
     pub metrics_stream: broadcast::Sender<IdentifiableMetrics>,
@@ -1181,6 +1183,11 @@ impl ImmortalService {
                     // If we *couldn’t* message the worker, or we hit the force threshold,
                     // finalize it server-side through the same completion path.
                     if !sent_to_worker || force {
+                        let timeout_reason = if force {
+                            "timeout (forced by watchdog)"
+                        } else {
+                            "timeout (worker unreachable; watchdog)"
+                        };
                         // Build a forced timeout ActivityResultV1
                         let forced = ActivityResultV1 {
                             activity_id: t.activity_id.clone(),
@@ -1189,11 +1196,7 @@ impl ImmortalService {
                             status: Some(immortal::activity_result_v1::Status::Timeout(
                                 immortal::Failure {
                                     failure: Some(failure::Failure {
-                                        message: if force {
-                                            "timeout (forced by watchdog)".to_string()
-                                        } else {
-                                            "timeout (worker unreachable; watchdog)".to_string()
-                                        },
+                                        message: timeout_reason.to_string(),
                                         ..Default::default()
                                     }),
                                 },
@@ -1202,7 +1205,20 @@ impl ImmortalService {
                         };
 
                         // IMPORTANT:
-                        let _ = self.completed_activity_inner(forced).await;
+                        match self.completed_activity_inner(forced).await {
+                            Ok(()) => self.alerting.emit(AlertEventV1::activity_timed_out(
+                                t.workflow_id,
+                                t.activity_id,
+                                t.run_id,
+                                t.worker_instance_id,
+                                timeout_reason,
+                            )),
+                            Err(error) => error!(
+                                workflow_id = t.workflow_id,
+                                activity_id = t.activity_id,
+                                "watchdog timeout finalization failed; alert event not emitted: {error}"
+                            ),
+                        }
 
                         // Cleanup attempt tracking once it's finalized (best-effort)
                         // activity_kill_attempts.remove(&t.activity_id);

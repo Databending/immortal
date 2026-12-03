@@ -1919,6 +1919,7 @@ dependencies = [
  "regex",
  "rmp-serde",
  "rust-s3",
+ "rustls",
  "schemars 1.1.0",
  "sentry",
  "serde",
