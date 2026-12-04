@@ -49,6 +49,67 @@ pub struct WorkflowHistoryMetadata {
 const BASE_REDIS_KEY: &str = "immortal:history";
 const WORKFLOW_BASE_REDIS_KEY: &str = formatcp!("{}:workflow", BASE_REDIS_KEY);
 
+/// Whether a workflow listing is unscoped, or restricted to a set of task queues.
+///
+/// This exists because `Option<Vec<String>>` cannot express it. `get_all_workflow_ids` does
+/// `task_queues.unwrap_or_default()` and passes the length to Lua, which gates its filter on
+/// `num_task_queues > 0` (`src/lua/get_all_workflows.lua`). So `None`, `Some(vec![])` and "no
+/// filter" are a single wire value — meaning a permitted set that happens to be empty would
+/// return *every* workflow in the instance rather than none. A scope restricted to nothing has
+/// to be representable, and has to short-circuit before Redis.
+///
+/// It is also a separate argument from the caller's own `task_queues` filter: merging a trusted
+/// value with an untrusted one in one parameter is the defect that made the blob routes
+/// unauthorizable. See `docs/http-port-prerequisites.md` item 2.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// Every task queue.
+    All,
+    /// Only these task queues. An empty vector permits nothing.
+    Queues(Vec<String>),
+}
+
+/// The task-queue filter to apply after narrowing a caller's filter by a [`Scope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveQueues {
+    /// Apply no task-queue filter.
+    Unfiltered,
+    /// Apply this filter. Always non-empty.
+    Queues(Vec<String>),
+    /// Nothing can match. Do not query Redis.
+    Empty,
+}
+
+impl Scope {
+    /// Intersect this scope with a caller-supplied task-queue filter.
+    ///
+    /// A caller filter can only ever narrow: a queue outside the scope cannot be reached by
+    /// asking for it.
+    pub fn narrow(&self, filter: Option<Vec<String>>) -> EffectiveQueues {
+        match self {
+            Scope::All => match filter {
+                None => EffectiveQueues::Unfiltered,
+                Some(f) if f.is_empty() => EffectiveQueues::Unfiltered,
+                Some(f) => EffectiveQueues::Queues(f),
+            },
+            Scope::Queues(permitted) if permitted.is_empty() => EffectiveQueues::Empty,
+            Scope::Queues(permitted) => match filter {
+                None => EffectiveQueues::Queues(permitted.clone()),
+                Some(f) if f.is_empty() => EffectiveQueues::Queues(permitted.clone()),
+                Some(f) => {
+                    let both: Vec<String> =
+                        f.into_iter().filter(|q| permitted.contains(q)).collect();
+                    if both.is_empty() {
+                        EffectiveQueues::Empty
+                    } else {
+                        EffectiveQueues::Queues(both)
+                    }
+                }
+            },
+        }
+    }
+}
+
 impl WorkflowHistoryMetadata {
     pub async fn get_opt(
         con: &mut MultiplexedConnection,
@@ -305,21 +366,33 @@ impl WorkflowHistoryMetadata {
         script.invoke_async(con).await
     }
 
+    /// List workflows within `scope`, further narrowed by the caller's `task_queues` filter.
+    ///
+    /// `scope` is trusted and `task_queues` is not; see [`Scope`] for why they are separate
+    /// arguments and why an empty scope must not reach Redis.
     pub async fn get_all(
         con: &mut MultiplexedConnection,
         limit: Option<usize>,
         offset: Option<usize>,
+        scope: &Scope,
         task_queues: Option<Vec<String>>,
         worker_ids: Option<Vec<String>>,
         worker_instance_ids: Option<Vec<String>>,
         status: Option<Status>,
         full: bool,
     ) -> Result<Vec<Self>> {
+        let queues = match scope.narrow(task_queues) {
+            // Short-circuit: the Lua cannot express "filter to nothing", so this must not be
+            // turned into a query.
+            EffectiveQueues::Empty => return Ok(vec![]),
+            EffectiveQueues::Unfiltered => None,
+            EffectiveQueues::Queues(q) => Some(q),
+        };
         let ids: Vec<String> = Self::get_all_workflow_ids(
             con,
             limit,
             offset,
-            task_queues,
+            queues,
             worker_ids,
             worker_instance_ids,
             status,
@@ -898,5 +971,75 @@ impl From<&ActivityRun> for ActivityRunHistoryMetadata {
             output,
             workflow_epoch: activity_run.workflow_epoch,
         }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::{EffectiveQueues, Scope};
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The reason this type exists.
+    ///
+    /// A permitted set that is empty must deny everything. Passed through the old
+    /// `Option<Vec<String>>` argument it became `num_task_queues == 0` in the Lua, which means
+    /// "no filter" — so the single most security-relevant case returned every workflow in the
+    /// instance.
+    #[test]
+    fn an_empty_scope_permits_nothing() {
+        assert_eq!(Scope::Queues(vec![]).narrow(None), EffectiveQueues::Empty);
+        assert_eq!(
+            Scope::Queues(vec![]).narrow(Some(v(&["a"]))),
+            EffectiveQueues::Empty,
+            "a caller filter must not widen an empty scope"
+        );
+    }
+
+    #[test]
+    fn an_unscoped_listing_applies_only_the_callers_filter() {
+        assert_eq!(Scope::All.narrow(None), EffectiveQueues::Unfiltered);
+        assert_eq!(
+            Scope::All.narrow(Some(v(&["a", "b"]))),
+            EffectiveQueues::Queues(v(&["a", "b"]))
+        );
+    }
+
+    #[test]
+    fn a_scope_applies_when_the_caller_asks_for_nothing_specific() {
+        assert_eq!(
+            Scope::Queues(v(&["a"])).narrow(None),
+            EffectiveQueues::Queues(v(&["a"]))
+        );
+    }
+
+    /// A caller filter can only narrow. Asking for a queue outside the scope cannot reach it.
+    #[test]
+    fn a_caller_filter_intersects_rather_than_replacing_or_appending() {
+        assert_eq!(
+            Scope::Queues(v(&["a", "b"])).narrow(Some(v(&["b", "c"]))),
+            EffectiveQueues::Queues(v(&["b"])),
+            "union would hand the caller queue c, which is outside their scope"
+        );
+    }
+
+    #[test]
+    fn a_disjoint_caller_filter_yields_nothing_rather_than_everything() {
+        assert_eq!(
+            Scope::Queues(v(&["a"])).narrow(Some(v(&["z"]))),
+            EffectiveQueues::Empty
+        );
+    }
+
+    /// An empty filter is the caller declining to filter, not asking for nothing.
+    #[test]
+    fn an_empty_caller_filter_is_not_a_request_for_nothing() {
+        assert_eq!(Scope::All.narrow(Some(vec![])), EffectiveQueues::Unfiltered);
+        assert_eq!(
+            Scope::Queues(v(&["a"])).narrow(Some(vec![])),
+            EffectiveQueues::Queues(v(&["a"]))
+        );
     }
 }

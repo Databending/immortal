@@ -6,6 +6,7 @@ use axum::{
 use crate::AppState;
 
 pub mod cron;
+pub mod queues;
 pub mod run;
 pub mod server;
 
@@ -36,6 +37,25 @@ pub fn router() -> Router<AppState> {
         .route("/crons/{id}/status", patch(cron::update_cron_status))
         .route("/crons/{id}", get(cron::get_cron))
         .route("/task-queues", get(server::get_task_queues))
+        // Queue inspection and management. `/task-queues` above stays a bare list of
+        // names for the cron form; these carry the counts and the controls.
+        .route("/queues", get(queues::get_queues))
+        .route("/queues/{task_queue}", get(queues::get_queue))
+        .route("/queues/{task_queue}", delete(queues::purge_queue))
+        .route("/queues/{task_queue}/pause", post(queues::pause_queue))
+        .route("/queues/{task_queue}/resume", post(queues::resume_queue))
+        .route(
+            "/queues/{task_queue}/workflow-order",
+            patch(queues::reorder_queue_workflows),
+        )
+        .route(
+            "/queued-workflows/{workflow_id}",
+            delete(queues::cancel_queued_workflow),
+        )
+        .route(
+            "/queued-activities/{workflow_id}/{activity_id}",
+            delete(queues::cancel_queued_activity),
+        )
         .route(
             "/workflows/{task_queue}",
             get(server::get_registered_workflows),

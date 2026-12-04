@@ -1,0 +1,981 @@
+//! The tonic `Immortal` gRPC service implementation.
+//!
+//! This lives in the library because `ImmortalService` is defined in `crate::service` and the
+//! `Immortal` trait comes from `immortal_lib`: with both foreign to the `server` binary, an
+//! `impl Immortal for ImmortalService` there violates the orphan rule. Moving it here also makes
+//! the worker plane reachable from `tests/`. See `docs/http-port-prerequisites.md` item 2.1.
+
+
+use crate::log_ingest::*;
+use crate::logging_state::*;
+
+use immortal_lib::common::Payloads;
+use immortal_lib::immortal::immortal_worker_action_v1::Action as WorkerAction;
+use immortal_lib::immortal::RequestSleepOptionsVersion;
+use chrono::Duration;
+use chrono::Utc;
+use crate::history::Status as HistoryStatus;
+use immortal_lib::common::Payload;
+use immortal_lib::immortal::call_result_version;
+use immortal_lib::immortal::call_version;
+use immortal_lib::immortal::notify_version;
+use immortal_lib::immortal::CallResultV1;
+use immortal_lib::immortal::CallResultVersion;
+use immortal_lib::immortal::CallVersion;
+use immortal_lib::immortal::ClientStartWorkflowOptionsV1;
+use immortal_lib::immortal::NotifyVersion;
+use immortal_lib::immortal::StartNotificationOptionsV1;
+use immortal_worker_lib::models::ActivitySchema;
+use immortal_worker_lib::models::CallSchema;
+use immortal_worker_lib::models::WfSchema;
+use immortal_lib::immortal::immortal_server::Immortal;
+use immortal_lib::immortal::{
+    activity_result_version, immortal_server_action_v1, immortal_server_action_version,
+    immortal_worker_action_version, request_start_activity_options_version,
+    workflow_result_version, ActivityResultV1, ActivityResultVersion,
+    ClientStartWorkflowOptionsVersion, ClientStartWorkflowResponse, ImmortalServerActionVersion,
+    ImmortalWorkerActionV1, ImmortalWorkerActionVersion, RequestStartActivityOptionsVersion,
+    WorkflowResultVersion,
+};
+use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::watch;
+use tokio_stream::StreamExt;
+use tracing::error;
+use tracing::warn;
+use uuid::Uuid;
+use crate::worker_state::*;
+use crate::Notification;
+use crate::history_metadata::{ActivityHistoryMetadata, WorkflowHistoryMetadata};
+use crate::metrics::IdentifiableMetrics;
+use crate::service::CallOptions;
+use crate::service::ImmortalService;
+use crate::timeline::WorkflowTimelineEntryV1;
+use crate::timeline::WorkflowTimelineEventV1;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming};
+
+#[tonic::async_trait]
+impl Immortal for ImmortalService {
+    type RegisterWorkerStream = ReceiverStream<Result<ImmortalWorkerActionVersion, Status>>;
+
+    async fn sleep(
+        &self,
+        _request: Request<RequestSleepOptionsVersion>,
+    ) -> Result<Response<()>, Status> {
+        Ok(Response::new(()))
+    }
+    async fn call_async(&self, request: Request<CallVersion>) -> Result<Response<()>, Status> {
+        match request.into_inner().version {
+            Some(call_version::Version::V1(call)) => {
+                // let (tx, _) = broadcast::channel::<CallResultV1>(100);
+
+                {
+                    let mut queue = self.call_queue.lock().await;
+                    match queue.get_mut(&call.call_type) {
+                        Some(queue) => {
+                            let call_options = CallOptions {
+                                call_type: call.call_type.clone(),
+                                input: call.input,
+                                task_queue: call.task_queue.clone(),
+                            };
+                            // check if call is already in the queue and if it is stackable
+                            if call.stackable.unwrap_or(false) {
+                                let existing_calls_in_queue =
+                                    queue.iter().map(|f| f.1.clone()).collect::<Vec<_>>();
+
+                                for existing_call_in_queue in existing_calls_in_queue {
+                                    if existing_call_in_queue == call_options {
+                                        self.call_notify.notify_one();
+                                        return Ok(Response::new(()));
+                                    }
+                                }
+                            }
+
+                            queue.push_back(Box::new((
+                                Uuid::new_v4().to_string(),
+                                call_options,
+                                None,
+                                Utc::now(),
+                            )));
+                        }
+                        None => {
+                            let mut queue2 = VecDeque::new();
+                            queue2.push_back(Box::new((
+                                Uuid::new_v4().to_string(),
+                                CallOptions {
+                                    call_type: call.call_type.clone(),
+                                    input: call.input,
+                                    task_queue: call.task_queue.clone(),
+                                },
+                                None,
+                                Utc::now(),
+                            )));
+                            queue.insert(call.call_type.clone(), queue2);
+                        }
+                    }
+                }
+
+                self.call_notify.notify_one();
+                Ok(Response::new(()))
+                // queue.get_mut(&call.call_type).unwrap().push_back((
+                //     Uuid::new_v4().to_string(),
+                //     call.clone(),
+                //     tx,
+                // ));
+                // match rx.recv().await {
+                //     Ok(payload) => Ok(Response::new(CallResultVersion {
+                //         version: Some(call_result_version::Version::V1(payload)),
+                //     })),
+                //     Err(_) => Err(Status::internal("Call failed")),
+                // }
+            }
+            _ => Err(Status::internal("unsupported version")),
+        }
+    }
+    async fn call(
+        &self,
+        request: Request<CallVersion>,
+    ) -> Result<Response<CallResultVersion>, Status> {
+        match request.into_inner().version {
+            Some(call_version::Version::V1(call)) => {
+                let mut rx = {
+                    let mut queue = self.call_queue.lock().await;
+                    match queue.get_mut(&call.call_type) {
+                        Some(queue) => {
+                            let (tx, rx) = mpsc::channel::<CallResultV1>(10);
+                            // need to switch from mpsc to broadcast
+                            // let existing_calls_in_queue =
+                            //     queue.iter().map(|f| f.1.clone()).collect::<Vec<_>>();
+                            let call_options = CallOptions {
+                                call_type: call.call_type.clone(),
+                                input: call.input,
+                                task_queue: call.task_queue.clone(),
+                            };
+                            // for existing_call_in_queue in existing_calls_in_queue {
+                            //     if existing_call_in_queue == call_options {
+                            //         self.call_notify.notify_one();
+                            //         // return Response::new(());
+                            //     }
+                            // }
+                            queue.push_back(Box::new((
+                                Uuid::new_v4().to_string(),
+                                call_options,
+                                Some(tx),
+                                Utc::now(),
+                            )));
+                            rx
+                        }
+                        None => {
+                            let (tx, rx) = mpsc::channel::<CallResultV1>(10);
+                            let mut queue2 = VecDeque::new();
+                            queue2.push_back(Box::new((
+                                Uuid::new_v4().to_string(),
+                                CallOptions {
+                                    call_type: call.call_type.clone(),
+                                    input: call.input,
+                                    task_queue: call.task_queue.clone(),
+                                },
+                                Some(tx),
+                                Utc::now(),
+                            )));
+                            queue.insert(call.call_type.clone(), queue2);
+                            rx
+                        }
+                    }
+                };
+
+                self.call_notify.notify_one();
+                // queue.get_mut(&call.call_type).unwrap().push_back((
+                //     Uuid::new_v4().to_string(),
+                //     call.clone(),
+                //     tx,
+                // ));
+                match rx.recv().await {
+                    Some(payload) => Ok(Response::new(CallResultVersion {
+                        version: Some(call_result_version::Version::V1(payload)),
+                    })),
+                    None => Err(Status::internal("Call failed")),
+                }
+            }
+            _ => Err(Status::internal("unsupported version")),
+        }
+    }
+    async fn notify(&self, request: Request<NotifyVersion>) -> Result<Response<()>, Status> {
+        {
+            if let Some(version) = request.into_inner().version {
+                match version {
+                    notify_version::Version::V1(v1) => {
+                        let workers = self.workers.read().await;
+                        let workers_to_notify = workers
+                            .iter()
+                            .filter(|(_, worker)| matches_any(&v1.task_queues, &worker.task_queue))
+                            .map(|(_, worker)| worker)
+                            .collect::<Vec<_>>();
+                        for worker in workers_to_notify {
+                            if let Err(e) = worker
+                                .tx
+                                .send(Ok(ImmortalWorkerActionVersion {
+                                    version: Some(immortal_worker_action_version::Version::V1(
+                                        ImmortalWorkerActionV1 {
+                                            action: Some(WorkerAction::Notify(
+                                                StartNotificationOptionsV1 {
+                                                    notification_id: Uuid::new_v4().to_string(),
+                                                    notification_type: v1.notify_type.clone(),
+                                                    notification_input: v1.input.clone(),
+                                                },
+                                            )),
+                                        },
+                                    )),
+                                }))
+                                .await
+                            {
+                                error!("Failed to send workflow notification: {:?}", e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Response::new(()))
+    }
+    async fn register_worker(
+        &self,
+        request: Request<Streaming<ImmortalServerActionVersion>>,
+    ) -> Result<Response<Self::RegisterWorkerStream>, Status> {
+        println!("received worker register call");
+        let mut stream = request.into_inner();
+        let mut worker_details = None;
+        if let Some(Ok(action)) = stream.next().await {
+            match action.version {
+                Some(immortal_server_action_version::Version::V1(x)) => match x.action {
+                    Some(immortal_server_action_v1::Action::RegisterWorker(wd)) => {
+                        worker_details = Some(wd);
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        println!("received worker details");
+        // Log persistence has a deliberately separate, bounded handoff. The incoming worker
+        // stream is allowed to update liveness and drop a full log, but it must never wait for
+        // Redis (or any future archive sink).
+        let log_limits = *SERVER_LOG_LIMITS
+            .get()
+            .expect("server log limits initialized at startup");
+        let metrics_stream = self.metrics_stream.clone();
+
+        let worker_instance_id;
+        let mut worker_details = worker_details
+            .clone()
+            .ok_or(tonic::Status::invalid_argument(
+                "Worker details never provided",
+            ))?;
+        {
+            // sometimes immortal freezes here, not sure why
+            println!("waiting to receive workers write handle");
+            let workers = self.workers.read().await;
+
+            worker_instance_id = Uuid::parse_str(&worker_details.instance_id)
+                .map_err(|_e| Status::invalid_argument("Worker instance id must be UUID v4."))?;
+            let worker_instance_ids = workers.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+
+            if worker_instance_ids.contains(&worker_instance_id) {
+                return Err(tonic::Status::invalid_argument(
+                    "Instance ID already registered.",
+                ));
+            }
+        }
+        let (log_tx, mut log_rx) = mpsc::channel::<PendingLog>(log_limits.records);
+        let queued_log_bytes = Arc::new(AtomicUsize::new(0));
+        let global_queued_log_bytes = SERVER_LOG_QUEUED_BYTES
+            .get()
+            .expect("server log bytes initialized at startup")
+            .clone();
+        let writer_pool = self.redis_pool.clone();
+        let writer_bytes = Arc::clone(&queued_log_bytes);
+        let writer_global_bytes = Arc::clone(&global_queued_log_bytes);
+        let writer_worker_id = worker_instance_id;
+        tokio::spawn(async move {
+            while let Some(pending) = log_rx.recv().await {
+                let size = log_size(&pending.log);
+                persist_log(writer_pool.clone(), pending, writer_worker_id).await;
+                // Include the writer's in-flight record in the memory budget. Redis stalls can
+                // therefore never hide one extra maximum-sized record per connected worker.
+                writer_bytes.fetch_sub(size, Ordering::AcqRel);
+                writer_global_bytes.fetch_sub(size, Ordering::AcqRel);
+            }
+        });
+        let worker_id2 = worker_instance_id.clone();
+        let ingress_worker_id = worker_details.worker_id.clone();
+        let ingress_task_queue = worker_details.task_queue.clone();
+        let running_activities = Arc::clone(&self.running_activities);
+        let orphaned_workflows = Arc::clone(&self.orphaned_workflows);
+        let orphaned_activities = Arc::clone(&self.orphaned_activities);
+        // The response stream can remain open after the request stream disappears. Keep an
+        // explicit signal so request-stream termination always deregisters this worker.
+        let (stream_closed_tx, mut stream_closed_rx) = oneshot::channel::<()>();
+        // let (metrics_stream, _) = broadcast::channel(10);
+        // let metrics_stream_sender = metrics_stream.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(Ok(action)) = stream.next().await {
+                match action.version {
+                    Some(immortal_server_action_version::Version::V1(x)) => match x.action {
+                        Some(immortal_server_action_v1::Action::Metrics(metrics)) => {
+                            metrics_stream
+                                .send(IdentifiableMetrics {
+                                    worker_id: worker_id2.to_string(),
+                                    cpu_pct: metrics.cput_pct,
+                                    mem_used: metrics.mem_used,
+                                    mem_total: metrics.mem_total,
+                                })
+                                .ok();
+                        }
+                        Some(immortal_server_action_v1::Action::CheckActivity(check_activity)) => {
+                            // Expect the worker to send back { activity_id, running } (bool)
+                            // If your proto uses different field names, adjust here.
+                            let running = check_activity.running;
+                            let id = check_activity.activity_id.clone();
+                            let mut map = orphaned_activities.write().await;
+                            if let Some(sender) = map.remove(&id) {
+                                let _ = sender.send(running);
+                            }
+                        }
+                        Some(immortal_server_action_v1::Action::CheckWorkflow(check_workflow)) => {
+                            // Expect the worker to send back { workflow_id, running } (bool)
+                            let running = check_workflow.running;
+                            let id = check_workflow.workflow_id.clone();
+                            let mut map = orphaned_workflows.write().await;
+                            if let Some(sender) = map.remove(&id) {
+                                let _ = sender.send(running);
+                            }
+                        }
+                        Some(immortal_server_action_v1::Action::ActivityHeartbeatV1(hb)) => {
+                            let mut running_activities = running_activities.write().await;
+                            refresh_activity_heartbeat(
+                                &mut running_activities,
+                                worker_id2,
+                                &hb.activity_id,
+                                &hb.workflow_id,
+                                &hb.activity_run_id,
+                                Some(hb.workflow_epoch),
+                            );
+                        }
+                        Some(immortal_server_action_v1::Action::LogEvent(log)) => {
+                            // A log refreshes liveness before size validation or queueing. Only a
+                            // fully identified, current activity run may do so.
+                            let workflow_epoch = if let (Some(activity_id), Some(activity_run_id)) =
+                                (log.activity_id.as_deref(), log.activity_run_id.as_deref())
+                            {
+                                let mut running_activities = running_activities.write().await;
+                                refresh_activity_heartbeat(
+                                    &mut running_activities,
+                                    worker_id2,
+                                    activity_id,
+                                    &log.workflow_id,
+                                    activity_run_id,
+                                    None,
+                                )
+                            } else {
+                                None
+                            };
+
+                            let size = log_size(&log);
+                            if size > log_limits.record_bytes {
+                                LOGGING_METRICS.oversized_dropped.fetch_add(1, Ordering::Relaxed);
+                                warn!("Dropping oversized worker log ({} bytes)", size);
+                                continue;
+                            }
+                            let reserved = queued_log_bytes.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |used| {
+                                    used.checked_add(size)
+                                        .filter(|next| *next <= log_limits.per_worker_bytes)
+                                },
+                            );
+                            if reserved.is_err() {
+                                LOGGING_METRICS.worker_budget_dropped.fetch_add(1, Ordering::Relaxed);
+                                warn!("Dropping worker log because the server byte budget is full");
+                                continue;
+                            }
+                            let global_reserved = global_queued_log_bytes.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |used| {
+                                    used.checked_add(size)
+                                        .filter(|next| *next <= log_limits.bytes)
+                                },
+                            );
+                            if global_reserved.is_err() {
+                                queued_log_bytes.fetch_sub(size, Ordering::AcqRel);
+                                LOGGING_METRICS.global_budget_dropped.fetch_add(1, Ordering::Relaxed);
+                                warn!("Dropping worker log because the global server byte budget is full");
+                                continue;
+                            }
+                            if let Ok(previous) = global_reserved {
+                                LOGGING_METRICS
+                                    .queue_high_water_bytes
+                                    .fetch_max(previous.saturating_add(size), Ordering::Relaxed);
+                            }
+                            let pending = PendingLog {
+                                log,
+                                workflow_epoch,
+                                worker_id: ingress_worker_id.clone(),
+                                task_queue: ingress_task_queue.clone(),
+                            };
+                            if log_tx.try_send(pending).is_err() {
+                                queued_log_bytes.fetch_sub(size, Ordering::AcqRel);
+                                global_queued_log_bytes.fetch_sub(size, Ordering::AcqRel);
+                                LOGGING_METRICS.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                                warn!("Dropping worker log because the server log queue is full or closed");
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            println!("incoming Stream ended");
+            let _ = stream_closed_tx.send(());
+        });
+
+        let (tx, rx) = mpsc::channel(100);
+
+        {
+            let mut workers = self.workers.write().await;
+
+            // let worker_ids = workers.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+            // println!("WORKER IDS: {:#?}", worker_ids);
+            let registered_workflows = worker_details
+                .registered_workflows
+                .iter_mut()
+                .map(|x| {
+                    (
+                        x.workflow_type.clone(),
+                        WfSchema {
+                            args: simd_json::from_slice(&mut x.args).unwrap(),
+                            output: simd_json::from_slice(&mut x.output).unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let registered_activities = worker_details
+                .registered_activities
+                .iter_mut()
+                .map(|x| {
+                    (
+                        x.activity_type.clone(),
+                        ActivitySchema {
+                            args: simd_json::from_slice(&mut x.args).unwrap(),
+                            output: simd_json::from_slice(&mut x.output).unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let registered_calls = worker_details
+                .registered_calls
+                .iter_mut()
+                .map(|x| {
+                    (
+                        x.call_type.clone(),
+                        CallSchema {
+                            args: simd_json::from_slice(&mut x.args).unwrap(),
+                            output: simd_json::from_slice(&mut x.output).unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            workers.insert(
+                worker_instance_id,
+                RegisteredWorker {
+                    // metrics_stream,
+                    registered_on: Utc::now(),
+                    activity_capacity: worker_details.activity_capacity,
+                    task_queue: worker_details.task_queue,
+                    workflow_capacity: worker_details.workflow_capacity,
+                    _incoming: handle,
+                    tx: tx.clone(),
+                    worker_id: worker_details.worker_id.clone(),
+                    registered_workflows,
+                    registered_activities,
+                    _registered_calls: registered_calls,
+                    max_activity_capacity: worker_details.activity_capacity,
+                    max_workflow_capacity: worker_details.workflow_capacity,
+                    instance_id: worker_instance_id.clone(),
+                },
+            );
+            // 1) WE FIRST NEED TO CHECK IF THE WORKFLOW EXISTS IN THE DATABASE
+            // 2) WE NEED TO SEE IF THE WORKFLOW HAS BEEN SETTLED
+            // 2.1) IF THE WORKFLOW HAS BEEN SETTLED. SEND A KILL COMMAND
+            // 2.2) IF THE WORKFLOW IS STILL RUNNING BUT IS AT A NEW EPOCH. SEND KILL COMMAND
+            // 2.3) IF WORKFLOW IS STILL RUNNING AND EPOCH MATCHES. ADD TO RUNNING_WORKFLOWS LIST
+            // WE SHOULD ALSO TRACK/SEND IF THE WORKFLOW/ACTIVITY HAS BEEN COMPLETED. THIS CAN BE
+            // DONE SAFELY AS WHEN A WORKER IS DISCONNECTED. NO NEW WF/ACTIVITIES ARE ADDED TO IT'S
+            // QUEUE SO IT WILL NOT PILE UP WITH HANGING RESULTS.
+            // this should also be done in a separate tokio task to avoid blocking the main thread
+            let running_workflows = worker_details.running_workflows;
+            let running_activities = worker_details.running_activities;
+            let mut con = self.redis_pool.get().await.unwrap();
+
+            let now = Utc::now();
+            {
+                for running_activity in running_activities {
+                    let mut guard = self.running_activities.write().await;
+                    let activity_id = running_activity.activity_id;
+                    let workflow_id = running_activity.workflow_id;
+                    let activity_run_id = running_activity.activity_run_id;
+                    let activity_metadata =
+                        ActivityHistoryMetadata::get_opt(&mut con, &workflow_id, &activity_id)
+                            .await
+                            .unwrap();
+
+                    if let Some(activity_metadata) = activity_metadata {
+                        let x = activity_metadata
+                            .runs
+                            .get(activity_metadata.runs.len() - 1)
+                            .unwrap();
+                        let (latest_run_id, workflow_epoch) =
+                            (x.run_id.to_string(), x.workflow_epoch);
+                        if latest_run_id == activity_run_id {
+                            guard.insert(
+                                activity_id,
+                                Box::new((
+                                    worker_instance_id.clone(),
+                                    vec![],
+                                    // probably turn this into a vec
+                                    RunningProperties {
+                                        start: activity_metadata.start_time.clone(),
+                                        worker_id: worker_details.worker_id.clone(),
+                                        worker_instance_id: worker_instance_id.clone(),
+                                        max_duration: Duration::seconds(30),
+                                        // Must be the activity's own timeout, not a flat 30s:
+                                        // an activity that legitimately runs for hours paces
+                                        // its heartbeats off the value it was dispatched with,
+                                        // so re-adopting it under 30s kills it on the first
+                                        // reconnect.
+                                        heartbeat_timeout: activity_metadata
+                                            .heartbeat_timeout
+                                            .unwrap_or(Duration::seconds(30)),
+                                        timeout: activity_metadata.start_time
+                                            + Duration::seconds(30),
+                                        kill_state: KillState::Healthy,
+                                        additional_properties: ActivityProperties {
+                                            workflow_id: workflow_id.clone(),
+                                            latest_run_id: latest_run_id,
+                                            index: activity_metadata.index,
+                                            last_heartbeat: now.clone(),
+                                            workflow_epoch,
+                                            // THIS IS INCORRECT
+                                            scheduled: now,
+                                            latest_run_start: None,
+                                        },
+                                    },
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
+
+            for running_workflow in running_workflows {
+                let wf =
+                    WorkflowHistoryMetadata::get_opt(&mut con, &running_workflow.workflow_id, true)
+                        .await
+                        .unwrap();
+                if let Some(wf) = wf {
+                    if matches!(wf.status, HistoryStatus::Completed) {
+                        // IGNORE
+                    } else if running_workflow.epoch != wf.epoch {
+                        let _ = self.kill_workflow(&running_workflow.workflow_id).await;
+                        // KILL AND IGNORE
+                    } else {
+                        // FINAL ADD WF BACK TO RUNNING WORKFLOWS
+
+                        let mut guard = self.running_workflows.write().await;
+                        guard.insert(
+                            running_workflow.workflow_id,
+                            Box::new((
+                                worker_instance_id.clone(),
+                                RunningProperties {
+                                    start: wf.start_time.clone(),
+                                    worker_id: worker_details.worker_id.clone(),
+                                    worker_instance_id: worker_instance_id.clone(),
+                                    max_duration: Duration::seconds(30),
+                                    heartbeat_timeout: Duration::seconds(30),
+                                    timeout: wf.start_time + Duration::seconds(30),
+                                    kill_state: KillState::Healthy,
+                                    additional_properties: ClientStartWorkflowOptionsV1 {
+                                        workflow_id: Some(wf.workflow_id.clone()),
+                                        workflow_type: wf.workflow_type.clone(),
+                                        workflow_version: "V1".to_string(),
+                                        // WE NEED TO FIGURE THIS ONE OUT
+                                        input: match wf.args.len() {
+                                            0 => None,
+                                            _ => Some(Payloads {
+                                                payloads: wf
+                                                    .args
+                                                    .into_iter()
+                                                    .map(|f| Payload {
+                                                        data: f.data.unwrap(),
+                                                        metadata: f.metadata.unwrap_or_default(),
+                                                    })
+                                                    .collect(),
+                                            }),
+                                        },
+                                        task_queue: wf.task_queue.clone(),
+                                    },
+                                },
+                            )),
+                        );
+                    }
+                } else {
+                    let _ = self.kill_workflow(&running_workflow.workflow_id).await;
+                    // KILL
+                }
+            }
+        }
+
+        let workers = Arc::clone(&self.workers);
+        self.call_notify.notify_one();
+        self.workflow_notify.notify_one();
+        self.activity_notify.notify_one();
+        let _ = self
+            .notification_tx
+            .send(Notification::WorkerAdded(worker_details.worker_id.clone()));
+
+        let notification_tx = self.notification_tx.clone();
+        let running_workflows = self.running_workflows.clone();
+        let disconnected_activities = self.running_activities.clone();
+        // let features = self.features.clone();
+
+        tokio::spawn(async move {
+            // `tx` is bounded, and this task is the only thing that removes the worker from
+            // `workers`. Awaiting a send here would block forever on a half-open connection --
+            // the receiver is still alive inside the response stream, so the send never errors --
+            // leaving a stale entry that rejects the worker's own reconnect. Never block: a worker
+            // that has not drained a single control message in this many consecutive seconds is
+            // gone, whatever the socket claims.
+            const MAX_CONSECUTIVE_FULL: u32 = 30;
+            let mut consecutive_full: u32 = 0;
+            loop {
+                // A live server-to-worker response channel is not evidence that the worker is
+                // still connected. Prefer an ended request stream over the periodic probe.
+                if stream_closed_rx.try_recv().is_ok() {
+                    break;
+                }
+                let action = ImmortalWorkerActionVersion {
+                    version: Some(immortal_worker_action_version::Version::V1(
+                        ImmortalWorkerActionV1 {
+                            action: Some(WorkerAction::Heartbeat(0)),
+                        },
+                    )),
+                };
+                match tx.try_send(Ok(action)) {
+                    Ok(_) => consecutive_full = 0,
+                    Err(TrySendError::Closed(_)) => break,
+                    Err(TrySendError::Full(_)) => {
+                        consecutive_full += 1;
+                        warn!(
+                            "worker {} is not draining its control channel ({}/{})",
+                            worker_instance_id, consecutive_full, MAX_CONSECUTIVE_FULL
+                        );
+                        if consecutive_full >= MAX_CONSECUTIVE_FULL {
+                            error!(
+                                "worker {} stopped draining its control channel; treating as disconnected",
+                                worker_instance_id
+                            );
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+
+            {
+                let mut workers = workers.write().await;
+                let x = workers.remove(&worker_instance_id);
+                let _ =
+                    notification_tx.send(Notification::WorkerRemoved(worker_instance_id.clone()));
+
+                let now = Utc::now();
+                // we need to find the running workflows and set them to orphaned
+
+                let mut running_workflows = running_workflows.write().await;
+
+                for (wf_id, running_workflow) in running_workflows.iter_mut() {
+                    if running_workflow.0 == worker_instance_id {
+                        running_workflow.1.kill_state = KillState::Orphaned { first_seen: now };
+
+                        println!(
+                            "wf {wf_id} set to orphaned because {} == {}",
+                            running_workflow.0, worker_instance_id
+                        )
+                    } else {
+                        println!(
+                            "wf {wf_id} not set to orphaned because {} != {}",
+                            running_workflow.0, worker_instance_id
+                        )
+                    }
+                }
+
+                drop(running_workflows);
+                let mut running_activities = disconnected_activities.write().await;
+                for running_activity in running_activities.values_mut() {
+                    if running_activity.0 == worker_instance_id {
+                        running_activity.2.kill_state = KillState::Orphaned { first_seen: now };
+                    }
+                }
+
+                if let Some(x) = x {
+                    println!("Stream ended and removed {:?}", x.worker_id);
+                } else {
+                    error!("Stream ended NO WORKER REMOVED {}", worker_instance_id);
+                    println!("Stream ended NO WORKER REMOVED {}", worker_instance_id);
+                }
+            }
+        });
+
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn execute_workflow(
+        &self,
+        request: Request<ClientStartWorkflowOptionsVersion>,
+    ) -> Result<Response<WorkflowResultVersion>, Status> {
+        let workflow_options = request.into_inner();
+        let mut rx = self.notification_rx.resubscribe();
+        let (tx, _rx) = watch::channel::<i32>(0);
+        let workflow_id = Uuid::parse_str(
+            &self
+                .start_workflow_internal(workflow_options, Some(tx))
+                .await?,
+        )
+        .map_err(|e| tonic::Status::invalid_argument(format!("Invalid UUID: {}", e)))?;
+        println!("executed workflow {workflow_id}");
+        loop {
+            match &rx.recv().await {
+                Ok(x) => match x {
+                    Notification::WorkflowResult(id, result) => {
+                        if *id == workflow_id {
+                            println!("workflow completed");
+                            let workflow_output = self
+                                .history
+                                .get_workflow_output(&result.workflow_id)
+                                .await
+                                .unwrap();
+                            return Ok(Response::new(WorkflowResultVersion {
+                                version: Some(workflow_result_version::Version::V1(
+                                    immortal_lib::immortal::WorkflowResultV1 {
+                                        workflow_id: result.workflow_id.clone(),
+                                        worker_instance_id: result.owner.clone().unwrap().instance_id.to_string(),
+                                        epoch: result.epoch,
+                                        worker_id: result.worker_id.clone().unwrap(),
+                                        status: match result.status {
+                                            HistoryStatus::Completed => Some(immortal_lib::immortal::workflow_result_v1::Status::Completed(immortal_lib::immortal::Success {
+                                                result: workflow_output.map(|data| Payload {
+                                                    data,
+                                                    metadata: result.output.clone().unwrap().metadata.unwrap().clone()
+                                                })
+                                            })),
+                                            HistoryStatus::Failed => Some(immortal_lib::immortal::workflow_result_v1::Status::Failed(immortal_lib::immortal::Failure{
+                                                failure: workflow_output.map(|mut data| simd_json::from_slice::<immortal_lib::failure::Failure>(&mut data).unwrap())
+                                            })),
+                                            _ => None
+
+                                        },
+                                    },
+                                )),
+                            }));
+                            // TODO
+                            // return Err(tonic::Status::unimplemented(format!("lol")));
+                        }
+                    }
+                    _ => {}
+                },
+                Err(_) => {}
+            }
+        }
+    }
+    async fn start_workflow(
+        &self,
+        request: Request<ClientStartWorkflowOptionsVersion>,
+    ) -> Result<Response<ClientStartWorkflowResponse>, Status> {
+        let workflow_options = request.into_inner();
+        let workflow_id = self.start_workflow_internal(workflow_options, None).await?;
+
+        println!("started workflow: {workflow_id}");
+        Ok(Response::new(ClientStartWorkflowResponse { workflow_id }))
+    }
+    async fn completed_activity(
+        &self,
+        request: Request<ActivityResultVersion>,
+    ) -> Result<Response<()>, Status> {
+        let activity_version = request.into_inner();
+        // let mut inform_worker = true;
+        match activity_version.version {
+            Some(activity_result_version::Version::V1(activity_result)) => {
+                self.completed_activity_inner(activity_result).await?;
+                // self.com
+                // Remove the activity from the running map
+                // I think what is happening is that tx is being dropped
+            }
+
+            None => {
+                return Err(Status::invalid_argument("Missing activity result version"));
+            }
+        }
+
+        Ok(Response::new(()))
+    }
+    async fn completed_call(
+        &self,
+        request: Request<CallResultVersion>,
+    ) -> Result<Response<()>, Status> {
+        let call_version = request.into_inner();
+        match call_version.version {
+            Some(call_result_version::Version::V1(call_result)) => {
+                let mut running_calls = self.running_calls.write().await;
+                // let tx = running_activities.get(&activity_result.activity_id).unwrap();
+                match running_calls.remove(&call_result.call_id) {
+                    Some(tx) => {
+                        if let Some(tx) = tx.0 {
+                            // need to watch out for this as it can increase past max
+
+                            match tx.send(call_result.clone()).await {
+                                Ok(_) => {}
+                                Err(e) => println!("{:#?}", e),
+                            }
+                        }
+                    }
+                    None => {
+                        return Err(Status::not_found("Activity not found"));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(Response::new(()))
+    }
+
+    // THE FOLLOWING IS UPDATED AND STORED IN REDIS
+    // 1) END TIME
+    // 2) STATUS
+    // 3) OUTPUT
+
+    async fn completed_workflow(
+        &self,
+        request: Request<WorkflowResultVersion>,
+    ) -> Result<Response<()>, Status> {
+        let workflow_version = request.into_inner();
+        // let mut inform_worker = true;
+        match workflow_version.version {
+            Some(workflow_result_version::Version::V1(workflow_result)) => {
+                // give it a time to let activities sync with redis
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                println!("COMPLETD WORKFLOW");
+                self.completed_workflow_inner(workflow_result).await?;
+                // self.com
+                // Remove the activity from the running map
+                // I think what is happening is that tx is being dropped
+            }
+
+            None => {
+                return Err(Status::invalid_argument("Missing workflow result version"));
+            }
+        }
+
+        // println!("finished");
+        Ok(Response::new(()))
+    }
+    async fn start_activity(
+        &self,
+        request: Request<RequestStartActivityOptionsVersion>,
+    ) -> Result<Response<ActivityResultVersion>, Status> {
+        let activity_version = request.into_inner();
+        match &activity_version.version {
+            Some(request_start_activity_options_version::Version::V1(activity_options)) => {
+                let (tx, rx) = oneshot::channel::<ActivityResultV1>();
+                {
+                    let now = Utc::now();
+                    let mut activity_queues = self.activity_queue.lock().await;
+                    let activity_index = self
+                        .history
+                        .get_workflow_activity_len(&activity_options.workflow_id)
+                        .await
+                        .map_err(|e| {
+                            Status::internal(format!(
+                                "Couldn't fetch workflow history activity length {}",
+                                e.to_string()
+                            ))
+                        })?;
+
+                    let mut con = self.redis_pool.get().await.unwrap();
+                    let _ = WorkflowTimelineEntryV1::new(
+                        &activity_options.workflow_id,
+                        activity_options.workflow_epoch,
+                        WorkflowTimelineEventV1::ActivityScheduled {
+                            activity_id: activity_options.idempotency_key.clone(),
+                            activity_type: activity_options.activity_type.clone(),
+                            task_queue: Some(activity_options.task_queue.clone()),
+                            hash: Some(activity_options.fingerprint.clone()),
+                        },
+                    )
+                    .append(&mut con)
+                    .await;
+
+                    // so new kind of bug when a server starts up a worker sends it it's finished
+                    // activities.
+                    // it is a race condition because the outbox doesn't send before
+                    // the new workflow calls the activity again. Because of this
+                    // the activity isn't set in running_activities (memory) because
+                    // the activity is in the outbox and no longer running. A solution would be to
+                    // side step the running_activities in memory and instead refer to the database
+
+                    match activity_queues.get_mut(&activity_options.task_queue) {
+                        Some(queue) => {
+                            queue.push_back(Box::new((
+                                activity_options.clone(),
+                                vec![tx],
+                                now,
+                                activity_index,
+                                None,
+                            )));
+                        }
+                        None => {
+                            let mut queue = VecDeque::new();
+                            queue.push_back(Box::new((
+                                activity_options.clone(),
+                                vec![tx],
+                                now,
+                                activity_index,
+                                None,
+                            )));
+                            activity_queues.insert(activity_options.task_queue.clone(), queue);
+                        }
+                    }
+                    self.activity_notify.notify_one();
+                }
+
+                match rx.await {
+                    Ok(payload) => Ok(Response::new(ActivityResultVersion {
+                        version: Some(activity_result_version::Version::V1(payload)),
+                    })),
+                    Err(e) => {
+                        println!("{:#?}", e);
+                        Err(Status::internal("Activity failed"))
+                    }
+                }
+            }
+            None => Err(Status::internal("unsupported version")),
+        }
+    }
+}

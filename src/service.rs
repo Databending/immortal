@@ -27,7 +27,7 @@ use immortal_lib::immortal::{
 use immortal_lib::immortal::{workflow_result_v1, WorkflowResultV1};
 use rand::Rng;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify, RwLock};
 use tonic::Status;
@@ -126,6 +126,10 @@ pub struct ImmortalService {
         >,
     >,
     pub workflow_notify: Arc<Notify>,
+    /// Task queues whose pending work the dispatchers must leave alone.
+    /// Pausing only stops *dispatch*: enqueueing still works and already-running
+    /// workflows and activities run to completion.
+    pub paused_task_queues: Arc<RwLock<HashSet<String>>>,
     pub workflow_queue: Arc<
         Mutex<
             HashMap<
@@ -241,6 +245,43 @@ async fn build_retry_activity_options(
 
 // Schedule a retry with exponential backoff (+ jitter)
 impl ImmortalService {
+    /// Build a service over a Redis pool and a cron manager.
+    ///
+    /// Spawns none of the background threads — `main` starts those explicitly after
+    /// construction, which is what lets a test build the same service without them.
+    /// Extracted from `main` so `tests/` can construct one; see
+    /// `docs/http-port-prerequisites.md` item 2.1.
+    pub fn new(
+        pool: bb8::Pool<RedisConnectionManager>,
+        cron_manager: Arc<Mutex<CronManager>>,
+    ) -> Self {
+        let (metrics_stream, _) = broadcast::channel::<IdentifiableMetrics>(1024);
+        let (notification_tx, notification_rx) = broadcast::channel(100);
+        Self {
+            alerting: crate::alerting::Alerting::start(pool.clone()),
+            cron_manager,
+            metrics_stream,
+            notification_tx: Arc::new(notification_tx),
+            notification_rx: Arc::new(notification_rx),
+            orphaned_activities: Arc::new(RwLock::new(HashMap::new())),
+            orphaned_workflows: Arc::new(RwLock::new(HashMap::new())),
+            workflow_queue: Arc::new(Mutex::new(HashMap::new())),
+            workflow_notify: Arc::new(Notify::new()),
+            paused_task_queues: Arc::new(RwLock::new(HashSet::new())),
+            activity_notify: Arc::new(Notify::new()),
+            call_notify: Arc::new(Notify::new()),
+            activity_queue: Arc::new(Mutex::new(HashMap::new())),
+            call_queue: Arc::new(Mutex::new(HashMap::new())),
+            history: History::new(&pool),
+            redis_pool: pool,
+            workers: Arc::new(RwLock::new(HashMap::new())),
+            running_activities: Arc::new(RwLock::new(HashMap::new())),
+            running_workflows: Arc::new(RwLock::new(HashMap::new())),
+            running_calls: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+
     pub async fn completed_workflow_inner(
         &self,
         workflow_result: WorkflowResultV1,
@@ -1520,6 +1561,7 @@ impl ImmortalService {
 
     pub fn activity_queue_thread(&self) {
         let activity_queue = Arc::clone(&self.activity_queue);
+        let paused_task_queues = Arc::clone(&self.paused_task_queues);
         let running_activities = Arc::clone(&self.running_activities);
         let notification_tx = Arc::clone(&self.notification_tx);
         let workers = Arc::clone(&self.workers);
@@ -1552,6 +1594,9 @@ impl ImmortalService {
                 loop {
                     // ---- POP ONE ITEM (hold lock briefly) ----
                     let popped = {
+                        // Taken before the queue lock, and only ever in that order, so a
+                        // pause cannot deadlock against dispatch.
+                        let paused = paused_task_queues.read().await;
                         let mut activity_queues = activity_queue.lock().await;
 
                         // Find a non-empty queue and pop one
@@ -1568,6 +1613,10 @@ impl ImmortalService {
 
                         // NOTE: this is "first non-empty". If you want fairness, add RR cursor later.
                         for (queue_name, q) in activity_queues.iter_mut() {
+                            // A paused queue keeps its entries and is simply not drained.
+                            if paused.contains(queue_name) {
+                                continue;
+                            }
                             if let Some(item) = q.pop_front() {
                                 out = Some((queue_name.clone(), item));
                                 break;
@@ -2092,6 +2141,7 @@ impl ImmortalService {
 
     pub fn workflow_queue_thread(&self) {
         let workflow_queue = Arc::clone(&self.workflow_queue);
+        let paused_task_queues = Arc::clone(&self.paused_task_queues);
         let workers = Arc::clone(&self.workers);
         let notification_tx = Arc::clone(&self.notification_tx);
         let history = self.history.clone();
@@ -2126,11 +2176,18 @@ impl ImmortalService {
                         ClientStartWorkflowOptionsV1,
                         Option<watch::Sender<i32>>,
                     )> = {
+                        // Taken before the queue lock, and only ever in that order, so a
+                        // pause cannot deadlock against dispatch.
+                        let paused = paused_task_queues.read().await;
                         let mut queues = workflow_queue.lock().await;
 
                         let mut out = None;
 
                         for (queue_name, q) in queues.iter_mut() {
+                            // A paused queue keeps its entries and is simply not drained.
+                            if paused.contains(queue_name) {
+                                continue;
+                            }
                             while let Some(item) = q.pop_front() {
                                 let (workflow_id, client_opts, sender) = *item;
 
@@ -2419,6 +2476,8 @@ impl ImmortalService {
                 &mut con,
                 None,
                 None,
+                // An internal sweep, not a request: it covers every queue by construction.
+                &crate::history_metadata::Scope::All,
                 None,
                 None,
                 None,
@@ -2533,5 +2592,203 @@ impl ImmortalService {
                 return Err(Status::internal("unsupported version"));
             }
         })
+    }
+
+    // -----------------------------------------------------------------
+    // Queue management
+    //
+    // These act on work that is still *waiting* in a queue. Work a worker has
+    // already picked up is no longer queued and has to go through
+    // `kill_workflow` / `kill_activity` instead.
+    // -----------------------------------------------------------------
+
+    /// Stop dispatching `task_queue`. Returns false when it was already paused.
+    ///
+    /// Pausing only holds back dispatch: callers can still enqueue onto the queue,
+    /// and workflows and activities already running continue to completion.
+    pub async fn pause_task_queue(&self, task_queue: &str) -> bool {
+        self.paused_task_queues
+            .write()
+            .await
+            .insert(task_queue.to_string())
+    }
+
+    /// Resume dispatching `task_queue`. Returns false when it was not paused.
+    ///
+    /// Both dispatchers are woken: they skipped this queue for as long as it was
+    /// paused, and nothing else is obliged to notify them once it is eligible again.
+    pub async fn resume_task_queue(&self, task_queue: &str) -> bool {
+        let resumed = self.paused_task_queues.write().await.remove(task_queue);
+        if resumed {
+            self.workflow_notify.notify_one();
+            self.activity_notify.notify_one();
+        }
+        resumed
+    }
+
+    pub async fn is_task_queue_paused(&self, task_queue: &str) -> bool {
+        self.paused_task_queues.read().await.contains(task_queue)
+    }
+
+    pub async fn paused_task_queue_names(&self) -> HashSet<String> {
+        self.paused_task_queues.read().await.clone()
+    }
+
+    /// The id a queued activity will be dispatched under: a retry carries the original
+    /// id, a first attempt is keyed by its idempotency key. Mirrors the choice
+    /// `activity_queue_thread` makes, so an id read off the queue addresses the same
+    /// entry the dispatcher would pick up.
+    fn queued_activity_id(
+        options: &RequestStartActivityOptionsV1,
+        activity_id: &Option<String>,
+    ) -> String {
+        activity_id
+            .clone()
+            .unwrap_or_else(|| options.idempotency_key.clone())
+    }
+
+    /// Hand a removed queued activity's waiters a cancellation.
+    ///
+    /// A queued activity has no run yet, so there is nothing for
+    /// `completed_activity_inner` to finalize; this mirrors what the dispatcher does
+    /// on a schedule-to-start timeout. Without it the workflow awaiting the activity
+    /// would block for the rest of its run.
+    fn fail_queued_activity_waiters(
+        options: &RequestStartActivityOptionsV1,
+        activity_id: &Option<String>,
+        txs: Vec<tokio::sync::oneshot::Sender<ActivityResultV1>>,
+        reason: &str,
+    ) {
+        let activity_id = Self::queued_activity_id(options, activity_id);
+        for tx in txs {
+            let _ = tx.send(ActivityResultV1 {
+                activity_id: activity_id.clone(),
+                workflow_id: options.workflow_id.clone(),
+                activity_run_id: Uuid::new_v4().to_string(),
+                workflow_epoch: options.workflow_epoch,
+                status: Some(immortal::activity_result_v1::Status::Cancelled(
+                    immortal::Cancellation {
+                        failure: Some(failure::Failure {
+                            message: reason.to_string(),
+                            ..Default::default()
+                        }),
+                    },
+                )),
+            });
+        }
+    }
+
+    /// Remove a workflow that is still waiting in a queue, returning the task queue it
+    /// came off. `None` means no queued workflow has that id.
+    ///
+    /// Dropping the entry drops its `watch::Sender`, so a caller blocked on a
+    /// synchronous start sees the channel close rather than a result.
+    pub async fn cancel_queued_workflow(&self, workflow_id: &str) -> Option<String> {
+        let mut queues = self.workflow_queue.lock().await;
+
+        let (queue_name, index) = queues.iter().find_map(|(queue_name, queue)| {
+            queue
+                .iter()
+                .position(|item| item.0 == workflow_id)
+                .map(|index| (queue_name.clone(), index))
+        })?;
+
+        if let Some(queue) = queues.get_mut(&queue_name) {
+            queue.remove(index);
+        }
+        queues.retain(|_, q| !q.is_empty());
+
+        Some(queue_name)
+    }
+
+    /// Remove a queued activity of `workflow_id`, returning the task queue it came off.
+    pub async fn cancel_queued_activity(
+        &self,
+        workflow_id: &str,
+        activity_id: &str,
+    ) -> Option<String> {
+        let removed = {
+            let mut queues = self.activity_queue.lock().await;
+
+            let (queue_name, index) = queues.iter().find_map(|(queue_name, queue)| {
+                queue
+                    .iter()
+                    .position(|item| {
+                        item.0.workflow_id == workflow_id
+                            && Self::queued_activity_id(&item.0, &item.4) == activity_id
+                    })
+                    .map(|index| (queue_name.clone(), index))
+            })?;
+
+            let item = queues.get_mut(&queue_name).and_then(|q| q.remove(index));
+            queues.retain(|_, q| !q.is_empty());
+
+            item.map(|item| (queue_name, item))
+        };
+
+        let (queue_name, item) = removed?;
+        let (options, txs, _scheduled, _index, activity_id) = *item;
+        Self::fail_queued_activity_waiters(&options, &activity_id, txs, "cancelled");
+
+        Some(queue_name)
+    }
+
+    /// Drop every pending workflow and activity of `task_queue`, returning how many of
+    /// each went. Running work is untouched.
+    pub async fn purge_task_queue(&self, task_queue: &str) -> (usize, usize) {
+        let workflows_removed = {
+            let mut queues = self.workflow_queue.lock().await;
+            queues.remove(task_queue).map(|q| q.len()).unwrap_or(0)
+        };
+
+        let drained = {
+            let mut queues = self.activity_queue.lock().await;
+            queues.remove(task_queue).unwrap_or_default()
+        };
+
+        let activities_removed = drained.len();
+        for item in drained {
+            let (options, txs, _scheduled, _index, activity_id) = *item;
+            Self::fail_queued_activity_waiters(&options, &activity_id, txs, "queue purged");
+        }
+
+        (workflows_removed, activities_removed)
+    }
+
+    /// Reorder the pending workflows of one task queue.
+    ///
+    /// `ordered_ids` need not name every entry: those named move to the front in the
+    /// order given, and anything unnamed keeps its relative order behind them. Ids that
+    /// are not in the queue are returned so the caller can report a stale order rather
+    /// than silently applying half of it. `None` means the queue has no pending
+    /// workflows at all.
+    pub async fn reorder_workflow_queue(
+        &self,
+        task_queue: &str,
+        ordered_ids: &[String],
+    ) -> Option<Vec<String>> {
+        {
+            let mut queues = self.workflow_queue.lock().await;
+            let queue = queues.get_mut(task_queue)?;
+
+            let mut remaining = std::mem::take(queue);
+            let mut unknown = Vec::new();
+
+            for id in ordered_ids {
+                match remaining.iter().position(|item| &item.0 == id) {
+                    Some(index) => {
+                        if let Some(item) = remaining.remove(index) {
+                            queue.push_back(item);
+                        }
+                    }
+                    None => unknown.push(id.clone()),
+                }
+            }
+            queue.extend(remaining);
+
+            drop(queues);
+            self.workflow_notify.notify_one();
+            Some(unknown)
+        }
     }
 }

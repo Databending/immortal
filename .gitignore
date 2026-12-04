@@ -8,3 +8,8 @@ dump.rdb
 errors.log
 jwt.pem
 docker-compose.yml
+
+# Worker-plane certificates and private keys (scripts/gen-certs.sh default output).
+# ca.key signs every certificate in the fleet; it must never be committed.
+/certs/
+*.key

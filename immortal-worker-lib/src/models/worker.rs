@@ -460,11 +460,19 @@ impl Worker {
         // Keepalive matters more here than anywhere: this is one bidi stream held open for
         // days. Without it a half-open connection is indistinguishable from an idle one, so the
         // worker never learns the server is gone and never runs its reconnect loop.
-        let endpoint = Channel::from_shared(config.url.clone())?
+        let mut endpoint = Channel::from_shared(config.url.clone())?
             .http2_keep_alive_interval(Duration::from_secs(20))
             .keep_alive_timeout(Duration::from_secs(10))
             .keep_alive_while_idle(true)
             .tcp_keepalive(Some(Duration::from_secs(20)));
+        // mTLS, when configured, is attached to the endpoint rather than to the channel, so
+        // the reconnect loop inherits it: tonic re-dials through this same endpoint, and a
+        // reconnect that dropped the client certificate would be rejected by the server rather
+        // than silently downgraded.
+        crate::tls::check_url_scheme(&config.url)?;
+        if let Some(tls) = crate::tls::client_tls_config()? {
+            endpoint = endpoint.tls_config(tls)?;
+        }
         let client = ImmortalClient::new(endpoint.connect().await?);
         let mut worker = Worker {
             outbox_notify: Arc::new(Notify::new()),

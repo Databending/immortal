@@ -1,6 +1,7 @@
 # Immortal Authentication and Authorization Plan
 
-**Status:** proposed
+**Status:** superseded by `auth-plan.md`. Failed review (`reviews/auth-authz-plan/`); kept for the
+review trail only. Do not implement from this document.
 
 **Audience:** maintainers of the Immortal server, the API/UI, and deployment infrastructure.
 

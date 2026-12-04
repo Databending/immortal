@@ -190,11 +190,24 @@ impl CronManager {
         // Returning an error instead lets the watcher log it and carry on.
         let immortal_url =
             std::env::var("IMMORTAL_URL").unwrap_or_else(|_| "http://localhost:10000".to_string());
-        let immortal_client: Arc<Mutex<Client>> = Arc::new(Mutex::new(
-            Client::connect(immortal_url.clone()).await.map_err(|error| {
-                anyhow::anyhow!("cron could not reach Immortal at {immortal_url}: {error}")
-            })?,
-        ));
+        // Cron dials the worker plane like any other client, so it needs the same certificates.
+        // The scheme check runs first: tonic picks TLS from the URI scheme rather than from the
+        // attached config, so an http:// URL with certificates present would connect in
+        // plaintext and quietly bypass mTLS.
+        crate::tls::check_url_scheme(&immortal_url)?;
+        let mut endpoint = tonic::transport::Endpoint::from_shared(immortal_url.clone())
+            .map_err(|error| anyhow::anyhow!("cron has an unusable IMMORTAL_URL: {error}"))?;
+        if let Some(tls) = crate::tls::client_tls_config()? {
+            endpoint = endpoint.tls_config(tls).map_err(|error| {
+                anyhow::anyhow!("cron could not build its TLS client config: {error}")
+            })?;
+        }
+        let immortal_client: Arc<Mutex<Client>> =
+            Arc::new(Mutex::new(Client::from_channel(
+                endpoint.connect().await.map_err(|error| {
+                    anyhow::anyhow!("cron could not reach Immortal at {immortal_url}: {error}")
+                })?,
+            )));
         // 2) Add/update desired jobs
         for spec in desired_filtered {
             // If exists and schedule+payload unchanged, skip. Otherwise re-add (simplest).

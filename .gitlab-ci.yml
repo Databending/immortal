@@ -63,4 +63,35 @@ server:
       - bin/tokio-console 
     expire_in: 1 day
 
-
+test:
+  stage: build
+  image:
+    name: rust:slim-bookworm
+    entrypoint: [""]
+  services:
+    # `tests/` needs a reachable Redis for anything past router dispatch. Tests that assert
+    # failure behaviour use an unconnected pool instead and need nothing here.
+    - name: redis:7-alpine
+      alias: redis
+  variables:
+    IMMORTAL_TEST_REDIS_URL: "redis://redis:6379"
+  script:
+    - apt-get update -y
+    - apt-get -y install pkg-config libssl-dev git make protobuf-compiler
+    - git config --global credential.helper store
+    - |-
+      if [ -n "$CI_JOB_TOKEN" ]; then \
+        echo "https://gitlab-ci-token:$CI_JOB_TOKEN@gitlab.databending.ca" > ~/.git-credentials; \
+      else \
+        echo "https://oauth2:$GIT_TOKEN@gitlab.databending.ca" > ~/.git-credentials; \
+      fi
+    - rustup default nightly
+    # console-subscriber is a non-optional dependency and does not compile without this cfg,
+    # whatever ENABLE_TOKIO_CONSOLE is set to at runtime.
+    - RUSTFLAGS="--cfg tokio_unstable" cargo +nightly test --lib --bins --tests
+  cache:
+    # Its own key: a different profile and a different RUSTFLAGS fingerprint from the build job,
+    # so sharing `server`'s cache would just thrash.
+    key: "$CI_COMMIT_REF_SLUG-test"
+    paths:
+      - target/debug/*

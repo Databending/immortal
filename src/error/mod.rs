@@ -35,6 +35,24 @@ pub enum AppError {
     InvalidUuid(#[from] uuid::Error),
     InvalidChrono(#[from] chrono::ParseError),
     InvalidBody(#[from] garde::Report),
+    /// No acceptable credential was presented. Carries no detail: every rejection reason must
+    /// read identically to a caller, or the response becomes an oracle for which part of a
+    /// token was wrong. See `auth::AuthError::public_message`.
+    Unauthorized,
+    /// The caller is authenticated but not permitted. Carries no detail: the body must not
+    /// describe what was denied or why.
+    Forbidden,
+    /// A dependency the request needed is unreachable. Distinct from `Error` because it is not
+    /// the caller's fault and is retryable. Carries which dependency, because that is
+    /// operationally useful to the caller and reveals nothing about them — unlike
+    /// `Unauthorized`, where any detail would be an oracle.
+    ServiceUnavailable(&'static str),
+    /// A client error that is not one of the parse failures above — a path/body mismatch, an
+    /// unsupported request shape. The message is shown to the caller, so it must describe the
+    /// request rather than the internals.
+    BadRequest(String),
+    /// The named resource does not exist, or has expired out of its TTL.
+    NotFound(String),
     #[error(transparent)]
     Error(#[from] anyhow::Error),
 }
@@ -91,6 +109,51 @@ impl IntoResponse for AppError {
                 )
                     .into_response()
             }
+
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                Json(simd_json::json!({
+                    "type": "Unauthorized",
+                    "message": "invalid credentials"
+                })),
+            )
+                .into_response(),
+
+            Self::ServiceUnavailable(what) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(simd_json::json!({
+                    "type": "ServiceUnavailable",
+                    "message": what
+                })),
+            )
+                .into_response(),
+
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                Json(simd_json::json!({
+                    "type": "Forbidden",
+                    "message": "Forbidden"
+                })),
+            )
+                .into_response(),
+
+            Self::BadRequest(message) => (
+                StatusCode::BAD_REQUEST,
+                Json(simd_json::json!({
+                    "type": "BadRequest",
+                    "message": message
+                })),
+            )
+                .into_response(),
+
+            Self::NotFound(message) => (
+                StatusCode::NOT_FOUND,
+                Json(simd_json::json!({
+                    "type": "NotFound",
+                    "message": message
+                })),
+            )
+                .into_response(),
 
             Self::Error(err) => {
                 let env = std::env::var("APP_ENV").unwrap_or("PROD".to_string());

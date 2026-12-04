@@ -1,5 +1,6 @@
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use simd_json::prelude::ValueAsMutObject;
 use simd_json::OwnedValue;
 use socketioxide::extract::{AckSender, State};
-use socketioxide::extract::{Data, SocketRef};
+use socketioxide::extract::{Data, SocketRef, TryData};
 use socketioxide::socket::DisconnectReason;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -47,7 +48,6 @@ impl MetricsRequest {
 pub enum FetchLogs {
     Workflow(FetchWorkflowLogs),
     Worker(Vec<String>),
-    TaskQueue(Vec<String>),
 }
 
 impl FetchLogs {
@@ -58,17 +58,69 @@ impl FetchLogs {
                 workers.sort();
                 &FetchLogs::Worker(workers)
             }
-            FetchLogs::TaskQueue(task_queues) => {
-                let mut task_queues = task_queues.clone();
-                task_queues.sort();
-                &FetchLogs::Worker(task_queues)
-            }
             FetchLogs::Workflow(workflow) => &FetchLogs::Workflow(workflow.clone()),
         };
         let json = simd_json::to_string(normalized_struct).unwrap();
         let mut hasher = DefaultHasher::new();
         json.hash(&mut hasher);
         format!("logs:{}", hasher.finish())
+    }
+}
+
+/// What a socket wants history updates for.
+///
+/// Every connection used to join a single `history-update` room unconditionally, and the producer
+/// emitted every `Notification` into it — so one connection received the metadata of every
+/// workflow in the instance, including `BlobRef`s carrying payload bytes. There was no resource
+/// for a policy to name: the room was a global singleton and no check placed before the join
+/// could narrow it. A subscription now has to say what it covers.
+/// See `docs/http-port-prerequisites.md` item 2.7.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(tag = "type", content = "spec")]
+pub enum HistoryWatch {
+    /// One workflow by id. Covers its activity-run notifications too.
+    Workflow(uuid::Uuid),
+    /// Worker registration and removal. Carries worker ids, not workflow metadata.
+    Workers,
+}
+
+/// The target string for a workflow.
+///
+/// Both the subscriber side ([`HistoryWatch::target`]) and the producer side
+/// ([`notification_target`]) go through this. They have to agree exactly or a subscription
+/// silently matches nothing, which is the kind of break no happy-path test notices.
+fn workflow_target(id: &uuid::Uuid) -> String {
+    format!("workflow:{id}")
+}
+
+/// The target string for worker registration events.
+fn workers_target() -> &'static str {
+    "workers"
+}
+
+impl HistoryWatch {
+    fn target(&self) -> String {
+        match self {
+            HistoryWatch::Workflow(id) => workflow_target(id),
+            HistoryWatch::Workers => workers_target().to_string(),
+        }
+    }
+}
+
+/// The subscription target a notification belongs to: a notification reaches a socket only if
+/// the socket subscribed to this target.
+fn notification_target(notification: &Notification) -> String {
+    match notification {
+        Notification::WorkflowStarted(id, _)
+        | Notification::WorkflowCompleted(id, _)
+        | Notification::WorkflowResult(id, _)
+        | Notification::WorkflowFailed(id, _)
+        | Notification::ActivityRunStarted(id, _)
+        | Notification::ActivityRunCompleted(id, _)
+        | Notification::ActivityRunFailed(id, _) => workflow_target(id),
+        Notification::WorkerAdded(_) | Notification::WorkerRemoved(_) => {
+            workers_target().to_string()
+        }
     }
 }
 
@@ -440,7 +492,6 @@ async fn fetch_logs_from_redis(
                 }
             }
         }
-        FetchLogs::TaskQueue(ref _task_queues) => {}
     }
     Ok(())
 }
@@ -449,7 +500,9 @@ pub async fn on_connect(
     socket: SocketRef,
     Data(_data): Data<OwnedValue>,
 
-    state: State<WsState>,
+    // Kept in the signature so socketioxide still injects it for the handlers registered below;
+    // `on_connect` itself no longer reads it, since history updates keep no refcount.
+    _state: State<WsState>,
     _pool: State<Pool<RedisConnectionManager>>,
     notification_tx: State<broadcast::Sender<Notification>>,
     _stream_tx: State<broadcast::Sender<IdentifiableMetrics>>,
@@ -480,84 +533,93 @@ pub async fn on_connect(
         },
     );
 
-    socket.join("history-update");
+    // History updates are opt-in. A socket receives nothing until it subscribes, and then only
+    // for the targets it named.
+    //
+    // Filtering is per socket rather than per room because the alternative needs a process-wide
+    // fan-out task, and a task outliving the socket that spawned it is what made the previous
+    // design's refcounting wrong in two separate ways. One receiver per subscribed socket is how
+    // `tokio::sync::broadcast` is meant to be used: it ends with its socket and needs no
+    // refcount. See `docs/http-port-prerequisites.md` item 2.7.
     {
+        let targets: Arc<DashMap<String, ()>> = Arc::new(DashMap::new());
+        let streaming = Arc::new(AtomicBool::new(false));
         let tx = notification_tx.clone();
+        let sub_targets = targets.clone();
 
-        let s2 = socket.clone();
-
-        let mut rx = tx.clone().subscribe();
-        let count_now = {
-            match state.subs.entry("history-update".to_string()) {
-                Entry::Occupied(mut e) => {
-                    *e.get_mut() += 1;
-                    *e.get()
-                }
-                Entry::Vacant(v) => {
-                    v.insert(1);
-                    1
-                }
-            }
-        };
-
-        if count_now == 1 {
-            println!("spawning");
-            tokio::spawn(async move {
-                let cancel = CancellationToken::new();
-                let cancel_child = cancel.clone();
-                loop {
-                    tokio::select! {
-                                            _ = cancel_child.cancelled() => break,
-
-                                            _ = tokio::time::sleep(Duration::from_millis(400)) => {
-                    if let Ok(z) = rx.recv().await {
-                        // println!("RECEIVED EVENT");
-                                        s2.within("history-update")
-                                            .emit(
-                                                "history-update",
-                                                &simd_json::serde::to_owned_value(z).unwrap_or(simd_json::json!({})),
-                                            )
-                                            .await
-                                            .ok();
-                                    }
-                                            }
-                                        }
-                }
-            });
-        }
         socket.on(
-            "history-notifications",
-            |_socket: SocketRef, Data::<OwnedValue>(data), ack: AckSender| async move {
-                // info!("Received event: {:?} ", data);
-                // println!("Received event: {:?} ", data);
-                ack.send(&data).ok();
+            "history:subscribe",
+            async move |socket: SocketRef, TryData::<HistoryWatch>(watch), ack: AckSender| {
+                let watch = match watch {
+                    Ok(watch) => watch,
+                    Err(error) => {
+                        ack.send(&simd_json::json!({
+                            "error": format!("invalid history subscription: {error}")
+                        }))
+                        .ok();
+                        return;
+                    }
+                };
+                let target = watch.target();
+                sub_targets.insert(target.clone(), ());
 
-                // socket.join("history-notifications");
-                // s2.join("history-update");
-                // let mut rx = tx.clone().subscribe();
-                // let handle = tokio::spawn(async move {
-                //     while let Ok(z) = rx.recv().await {
-                //         s2.emit(
-                //             "history-update",
-                //             &simd_json::serde::to_owned_value(z).unwrap_or(simd_json::json!({})),
-                //         )
-                //         .ok();
-                //     }
-                //
-                //     // info!("Stream ended");
-                // });
-                //
-                // info!("Stream ended");
-                // let abort = handle.abort_handle();
-                // socket.on_disconnect(|_socket: SocketRef, _reason: DisconnectReason| async move {
-                //     // sink.unsubscribe("immortal::logs").await.unwrap();
-                //     abort.abort();
-                //     println!("aborting stream");
-                //     // handle.abort();
-                // })
+                // Start this socket's receiver on its first subscription.
+                if !streaming.swap(true, Ordering::SeqCst) {
+                    let mut rx = tx.subscribe();
+                    let socket = socket.clone();
+                    let targets = sub_targets.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(notification) => {
+                                    if !targets.contains_key(&notification_target(&notification)) {
+                                        continue;
+                                    }
+                                    let payload = simd_json::serde::to_owned_value(notification)
+                                        .unwrap_or(simd_json::json!({}));
+                                    // A failed emit means the socket is gone. There is no
+                                    // separate shutdown signal, so a disconnected socket's
+                                    // receiver stays parked on `recv` until the next
+                                    // notification wakes it and this breaks.
+                                    if socket.emit("history-update", &payload).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                                    tracing::warn!(
+                                        "history subscriber lagged; {missed} notifications dropped"
+                                    );
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    });
+                }
+
+                ack.send(&simd_json::json!({ "subscribed": target })).ok();
+            },
+        );
+
+        let unsub_targets = targets.clone();
+        socket.on(
+            "history:unsubscribe",
+            async move |TryData::<HistoryWatch>(watch), ack: AckSender| {
+                if let Ok(watch) = watch {
+                    unsub_targets.remove(&watch.target());
+                }
+                ack.send(&simd_json::json!({ "ok": true })).ok();
             },
         );
     }
+
+    // A pure echo, kept as-is. Its commented-out body referenced the global `history-update`
+    // room and has been removed with it.
+    socket.on(
+        "history-notifications",
+        |_socket: SocketRef, Data::<OwnedValue>(data), ack: AckSender| async move {
+            ack.send(&data).ok();
+        },
+    );
 
     // LOGS
     socket.on(
@@ -727,28 +789,100 @@ pub async fn on_connect(
                 socket.ns(),
                 reason
             );
+            // Nothing to clean up for history updates: there is no global room and no
+            // refcount any more — each subscribed socket owns its own receiver, which ends
+            // with the socket. See `docs/http-port-prerequisites.md` item 2.7.
+
             if let Some(set) = state
                 .by_socket
                 .remove(&socket.id.to_string())
                 .map(|(_, s)| s)
             {
                 for job_id in set {
-                    // Leave the room if still in it (safe to call)
-                    {
-                        socket.leave(room(&job_id, "logs"));
-                        dec_and_maybe_stop(&state, &job_id);
-                    }
-                    {
-                        socket.leave(room(&job_id, "metrics"));
-                        dec_and_maybe_stop(&state, &job_id);
-                    }
-                    {
-                        socket.leave("history-update");
-                        dec_and_maybe_stop(&state, "history-update");
-                    }
+                    // One element of `by_socket` is one subscription of one kind: `job_id` is
+                    // already namespaced by its producer — `FetchLogs::to_room_id_hashed`
+                    // returns `logs:<hash>` and `MetricsRequest::to_room_id_hashed` returns
+                    // `metrics:<hash>` — so logs and metrics can never share a `subs` key.
+                    //
+                    // Hence exactly one decrement. This used to decrement twice per element,
+                    // which was an unconditional 2x over-decrement: since
+                    // `dec_and_maybe_stop` treats `*e <= 1` as the last subscriber, the first
+                    // call could zero the count and cancel a producer other sockets were still
+                    // using while the second no-oped on the removed key. Subscribing to both
+                    // kinds yields two distinct elements, so there was never a both-kinds case
+                    // that needed two.
+                    //
+                    // Both rooms are left because the kind is recoverable only from the prefix
+                    // and `leave` on a room the socket was never in is a no-op — the same
+                    // property the previous code already relied on.
+                    socket.leave(room(&job_id, "logs"));
+                    socket.leave(room(&job_id, "metrics"));
+                    dec_and_maybe_stop(&state, &job_id);
                 }
             }
             // handle.abort();
         },
     )
+}
+
+
+#[cfg(test)]
+mod history_subscription_tests {
+    use super::{notification_target, workflow_target, workers_target, HistoryWatch};
+    use crate::Notification;
+    use uuid::Uuid;
+
+    /// The invariant that matters: the string a subscriber registers and the string the producer
+    /// routes on must be identical. If these drift, a subscription matches nothing and the
+    /// client sees silence rather than an error.
+    #[test]
+    fn subscriber_and_producer_agree_on_the_target_string() {
+        let id = Uuid::new_v4();
+        assert_eq!(HistoryWatch::Workflow(id).target(), workflow_target(&id));
+        assert_eq!(HistoryWatch::Workers.target(), workers_target());
+    }
+
+    /// A subscriber to one workflow must not match another's target. This is the property the
+    /// old global `history-update` room could not provide at all.
+    #[test]
+    fn workflow_targets_are_distinct_per_workflow() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        assert_ne!(
+            HistoryWatch::Workflow(a).target(),
+            HistoryWatch::Workflow(b).target()
+        );
+        assert_ne!(HistoryWatch::Workflow(a).target(), HistoryWatch::Workers.target());
+    }
+
+    /// Worker events route to their own target rather than into every workflow subscription.
+    #[test]
+    fn worker_notifications_route_to_the_workers_target() {
+        assert_eq!(
+            notification_target(&Notification::WorkerAdded("w1".to_string())),
+            workers_target()
+        );
+        assert_eq!(
+            notification_target(&Notification::WorkerRemoved(Uuid::new_v4())),
+            workers_target()
+        );
+    }
+
+    /// The wire shape clients must send, pinned because a change to it breaks every subscriber.
+    /// The last assertion is the point of item 2.7: there is no way to ask for everything.
+    #[test]
+    fn subscription_wire_shape_is_tagged_and_has_no_catch_all() {
+        let id = Uuid::new_v4();
+        let workflow: HistoryWatch =
+            serde_json::from_str(&format!(r#"{{"type":"Workflow","spec":"{id}"}}"#)).unwrap();
+        assert_eq!(workflow.target(), workflow_target(&id));
+
+        let workers: HistoryWatch = serde_json::from_str(r#"{"type":"Workers"}"#).unwrap();
+        assert_eq!(workers.target(), workers_target());
+
+        assert!(
+            serde_json::from_str::<HistoryWatch>(r#"{"type":"Everything"}"#).is_err(),
+            "there must be no way to subscribe to the whole instance"
+        );
+    }
 }

@@ -10,7 +10,9 @@ tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "ti
 serde = { version = "1.0", features = ["derive"] }
 anyhow = "1.0.98"
 simd-json = {version="0.15.1"}
-tonic = "0.14"
+tonic = { version = "0.14", features = ["tls-ring"] }
+# Declared so the worker can pin the rustls crypto provider explicitly (see src/tls.rs).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 prost = "0.14.1"
 tracing-subscriber = {version = "0.3.19", features=["env-filter"]}
 sysinfo = "0.36.1"

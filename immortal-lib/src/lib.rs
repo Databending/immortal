@@ -23,7 +23,10 @@ use immortal::{
     immortal_client::ImmortalClient,
 };
 use serde::de::DeserializeOwned;
-use tonic::{codec::CompressionEncoding, transport::Channel};
+use tonic::{
+    codec::CompressionEncoding,
+    transport::{Channel, Endpoint},
+};
 
 #[derive(Clone)]
 pub struct Client {
@@ -31,12 +34,25 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn connect(addr: String) -> Result<Self, tonic::transport::Error> {
-        let mut inner = ImmortalClient::connect(addr).await?;
-        inner = inner
+    /// Wraps an already-connected channel, applying the compression settings every Immortal
+    /// client uses.
+    ///
+    /// Callers that need transport security build the channel themselves -- attaching a
+    /// `ClientTlsConfig` to the endpoint -- and come in through here, so the TLS decision stays
+    /// with the process that owns the certificates and is not duplicated in this wrapper.
+    pub fn from_channel(channel: Channel) -> Self {
+        let inner = ImmortalClient::new(channel)
             .send_compressed(CompressionEncoding::Zstd)
             .accept_compressed(CompressionEncoding::Zstd);
-        Ok(Self { inner })
+        Self { inner }
+    }
+
+    /// Dials `addr` with no transport security. Use [`Client::from_channel`] when the worker
+    /// plane is running mTLS.
+    pub async fn connect(addr: String) -> Result<Self, tonic::transport::Error> {
+        Ok(Self::from_channel(
+            Endpoint::from_shared(addr)?.connect().await?,
+        ))
     }
 
     pub async fn execute_workflow_v1(

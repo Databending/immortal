@@ -146,7 +146,6 @@ pub async fn fetch_log_history_from_redis(
             //     }
             // }
         }
-        FetchLogs::TaskQueue(ref _task_queues) => {}
     }
     Ok(logs)
 }

@@ -1,6 +1,18 @@
 # Immortal mTLS Plan
 
-**Status:** proposed
+**Status:** superseded in part. Failed review (`reviews/mtls-plan/`); to be replaced by
+`worker-plane-transport.md`. Read with `decisions/0001-worker-plane-identity.md`.
+
+> **Void under decision D1 (Cedar, 2026-12-03):** §4's casbin non-goal, §7.1's `subject: String`
+> field, and **§8 in its entirety**. Those exist only to make Casbin's `(sub, dom, obj, act)` tuple
+> derivable from `model.conf`, which is deleted. Authorization for the worker plane belongs in the
+> Cedar schema owned by `auth-plan.md`; this document owns transport only (D4). §2 and §2.3 were
+> verified by four reviewers and carry forward unchanged.
+>
+> **Void under decision D3 (2026-12-03):** this document's `namespace` is the tenancy axis; the
+> decided word is **`tenant`**, and `namespace` is reserved for the Kubernetes namespace. The
+> replacement must not inherit `namespace` for tenancy. Note §2.3's hole 6 and §14's
+> `IMMORTAL_NAMESPACE` row are *correct as written* — they describe the k8s namespace.
 
 **Audience:** maintainers of the Immortal server, the Rust worker SDK, and the deployment
 infrastructure that runs both.
@@ -14,7 +26,7 @@ adds mutual TLS to the gRPC control plane so that:
 2. The server learns a **verified** identity for every peer, instead of trusting the identity the
    peer asserts in its first protocol frame.
 3. That verified identity becomes the `sub` and `dom` inputs to the authorization model already
-   sketched in [`model.conf`](../model.conf), which is written but unused.
+   sketched in `model.conf` (deleted), which is written but unused.
 
 mTLS is the prerequisite for authorization. Encryption is the smaller half of the win; the larger
 half is that `task_queue` and `namespace` stop being self-asserted strings.
@@ -36,7 +48,7 @@ on any route in [api/v1/mod.rs](../src/api/v1/mod.rs).
 
 `AppState` carries a `pub_key: JwtPublicBytes` loaded from `jwt.pem`
 ([server.rs:510](../src/server.rs#L510)) that **nothing ever reads**. `EXTERNAL_AUTH_JWK_URIS` is
-set in `.env` and referenced nowhere in the source. [`model.conf`](../model.conf) defines a casbin
+set in `.env` and referenced nowhere in the source. `model.conf` (deleted) defines a casbin
 RBAC-with-domains model over subjects shaped `usr_*`, `sa_*`, `wk_*` — no casbin dependency is in
 `Cargo.toml`.
 
@@ -106,7 +118,7 @@ Items 1–3 are the reason to do this work. The certificate is the only place wh
   the JWT/JWK machinery already half-present (`jwt.pem`, `EXTERNAL_AUTH_JWK_URIS`). It is a separate
   plan; see §17.
 - **Casbin.** Phase 1 ships a hand-written method/role matrix (§8). It must be shaped so the
-  `(sub, dom, obj, act)` tuple from [`model.conf`](../model.conf) is derivable, but the policy
+  `(sub, dom, obj, act)` tuple from `model.conf` (deleted) is derivable, but the policy
   engine itself is deferred.
 - **Full multi-tenancy.** The certificate will carry a verified namespace, and the server will
   reject cross-namespace claims, but re-keying the queue maps and Redis history by namespace is
@@ -236,7 +248,7 @@ pub struct Peer {
 }
 ```
 
-The `subject` / `namespace` prefixes line up with [`model.conf`](../model.conf)'s `usr_*`, `sa_*`,
+The `subject` / `namespace` prefixes line up with `model.conf` (deleted)'s `usr_*`, `sa_*`,
 `wk_*` convention so the eventual casbin request is `(peer.subject, peer.namespace, obj, act)` with
 nothing to recompute. `usr_*` stays reserved for the human identities that arrive with the HTTP-port
 plan.

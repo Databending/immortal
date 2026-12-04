@@ -7,7 +7,7 @@ edition = "2021"
 resolver="2"
 
 [dependencies]
-tonic = {version = "0.14.2", features=["zstd"]}
+tonic = {version = "0.14.2", features=["zstd", "tls-ring"]}
 # Declared only so `main` can install the crypto provider explicitly (see src/server.rs).
 # Features are a strict subset of what kube -> hyper-rustls already enables, so the resolved
 # feature set is unchanged; `aws_lc_rs` is deliberately excluded.
@@ -68,6 +68,17 @@ flate2 = "1.1.5"
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = {version = "0.6", features = ["profiling"]}
 
+# Authentication. Versions match what the lock already resolves transitively, so these reuse
+# compiled copies rather than adding a second graph.
+jsonwebtoken = "12.0.0"
+async-trait = "0.1.89"
+arc-swap = "1.7.1"
+reqwest = { version = "0.12.24", features = ["json"] }
+
+[lib]
+name = "immortal"
+path = "src/lib.rs"
+
 [[bin]]
 name = "server"
 path = "src/server.rs"
@@ -86,3 +97,8 @@ path = "src/worker.rs"
 # [features]
 # server=["dep:tokio-stream", "dep:immortal-macros", "dep:dotenvy", "dep:immortal-macros", "dep:axum", "dep:o2o", "dep:redis", "dep:bb8-redis" ,"dep:rand","dep:regex", "dep:socketioxide", "dep:tower", "dep:tower-http", "dep:itertools", "dep:const_format", "dep:console-subscriber", "dep:tikv-jemallocator", "dep:thiserror", "dep:strum", "dep:garde"]
 # worker=["dep:immortal-macros", "dep:dotenvy"]
+
+[dev-dependencies]
+# `tower::ServiceExt::oneshot` drives the shipped Router without binding a socket.
+tower = { version = "0.5.2", features = ["util"] }
+http-body-util = "0.1"

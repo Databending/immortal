@@ -119,7 +119,9 @@ MALLOC_CONF=abort_conf:true,dirty_decay_ms:0,muzzy_decay_ms:0
 _RJEM_MALLOC_CONF=abort_conf:true,dirty_decay_ms:0,muzzy_decay_ms:0
 ```
 
-As well as a jwt.pem file for security 
+A `jwt.pem` file is currently required at startup: `AppState.pub_key` is loaded from it and the
+load `.expect()`s, so the server panics at boot without it. Nothing ever reads the key.
+`docs/auth-plan.md` removes both the file and the field; until that lands, generate one with:
 ```
 openssl genpkey -algorithm RSA -out private.pem -pkeyopt rsa_keygen_bits:4096
 openssl rsa -pubout -in private.pem -out jwt.pem
@@ -214,7 +216,7 @@ immortal:history:workflow:<wf_id>:activity:<activity_id>:runs    (bytes, Vec<Act
 [ ] Auto-scaling system 
 [X] Migrate from storing history as string and instead as json
 [ ] Multi-tenancy
-[ ] Security (Casbin)
+[ ] Security (Cedar) - see docs/auth-plan.md
 [ ] HA (clustering)
 [ ] Sleep
 [ ] S3 storage

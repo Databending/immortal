@@ -1,6 +1,6 @@
 use crate::error::AppError;
 use crate::history::{get_blob_raw, Status as Status2};
-use crate::history_metadata::{WorkflowHistoryMetadata, WorkflowHistoryMetadataVersion};
+use crate::history_metadata::{Scope, WorkflowHistoryMetadata, WorkflowHistoryMetadataVersion};
 use crate::state::AppState;
 use crate::utils::log::{
     delete_workflow_logs_from_s3, fetch_log_history_from_redis, fetch_workflow_logs_from_s3,
@@ -13,7 +13,7 @@ use axum::extract::Path;
 use axum::http::header;
 use axum::{
     extract::{Query, State},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -66,18 +66,85 @@ pub struct HistoryFilter {
     worker_instance_ids: Option<String>,
     task_queues: Option<String>,
     status: Option<Status2>,
+    /// Rows per page. Defaults to 100 — the value this route used to hardcode, *not* the data
+    /// layer's own default of 10, which would change every existing caller's page size.
+    /// Clamped, because the Lua walks the index until it has `offset + limit` matches and then
+    /// issues one `get_opt` per row against single-threaded Redis.
+    limit: Option<usize>,
+    offset: Option<usize>,
 }
 
+/// Rows per page when the caller does not ask, matching the previous hardcoded window.
+const HISTORY_DEFAULT_LIMIT: usize = 100;
+/// Ceiling on rows per page, matching the clamp `get_logs_v2` already applies.
+const HISTORY_MAX_LIMIT: usize = 1_000;
+
+/// Which blob of a workflow to read.
+///
+/// These are the only four key shapes that reach a client as a `BlobRef` in a history
+/// response — built at `history_metadata.rs` lines 96, 112, 557 and 788. Note that
+/// `activity_output_key` is deliberately absent: nothing ever writes it, so an arm for it would
+/// be permanently null.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobField {
+    WorkflowArg,
+    WorkflowOutput,
+    ActivityInput,
+    ActivityRunOutput,
+}
+
+/// A server-resolved blob reference.
+///
+/// This replaces a `path: String` that was passed straight to `GET`. The caller named a Redis
+/// key and the server read it, so the authorization check and the effect were the same untrusted
+/// input and any blob in the instance was readable. The server now builds the key from a
+/// workflow id it can decide about. See `docs/http-port-prerequisites.md` item 2.3.
 #[derive(Deserialize, Debug)]
-pub struct BlobRef {
-    path: String,
+pub struct BlobTarget {
+    workflow_id: Uuid,
+    field: BlobField,
+    /// Required for `workflow_arg`.
+    index: Option<usize>,
+    /// Required for `activity_input` and `activity_run_output`.
+    activity_id: Option<String>,
+    /// Required for `activity_run_output`.
+    run_id: Option<String>,
     encode: Option<bool>,
+}
+
+impl BlobTarget {
+    /// Build the Redis key from the key builders, or reject the request.
+    ///
+    /// Every arm is total over the parameters it needs: a missing companion is a `400` rather
+    /// than a key with an empty segment in it.
+    fn redis_key(&self) -> Result<String, AppError> {
+        let workflow_id = self.workflow_id.to_string();
+        let missing = |what: &str| {
+            AppError::BadRequest(format!("field={:?} requires {what}", self.field))
+        };
+        Ok(match self.field {
+            BlobField::WorkflowArg => {
+                crate::history::workflow_args_key(&workflow_id, self.index.ok_or_else(|| missing("index"))?)
+            }
+            BlobField::WorkflowOutput => crate::history::workflow_output_key(&workflow_id),
+            BlobField::ActivityInput => crate::history::activity_input_key(
+                &workflow_id,
+                self.activity_id.as_deref().ok_or_else(|| missing("activity_id"))?,
+            ),
+            BlobField::ActivityRunOutput => crate::history::run_output_blob_key(
+                &workflow_id,
+                self.activity_id.as_deref().ok_or_else(|| missing("activity_id"))?,
+                self.run_id.as_deref().ok_or_else(|| missing("run_id"))?,
+            ),
+        })
+    }
 }
 
 pub async fn delete_history(
     State(state): State<AppState>,
     Path(workflow_id): Path<Uuid>,
-) -> impl IntoResponse {
+) -> Result<Json<()>, AppError> {
     if let Ok(mut connection) = state.redis.get().await {
         if let Err(error) = connection
             .hset::<_, _, _, ()>(
@@ -106,28 +173,35 @@ pub async fn delete_history(
                     .hdel::<_, _, ()>(ARCHIVE_DELETE_PENDING_KEY, workflow_id.to_string())
                     .await;
             }
-            Json(())
+            Ok(Json(()))
         }
         Err(e) => {
-            println!("{:#?}", e);
-            Json(())
+            tracing::error!("deleting workflow history for {workflow_id} failed: {e:#}");
+            Err(AppError::Error(e))
         }
     }
 }
 
+/// `DELETE /workflow/kill/{id}`.
+///
+/// Both arms used to return `200 Json(())`, so a failure reported success and an
+/// authorization denial raised inside the handler would have told the caller the workflow was
+/// killed. `auth-plan.md` §9.1 requires this route to load metadata before it can decide, so the
+/// denial has to come from here rather than from a layer in front.
+/// See `docs/http-port-prerequisites.md` item 2.2.
 pub async fn kill_workflow(
     State(state): State<AppState>,
     Path(workflow_id): Path<Uuid>,
-) -> impl IntoResponse {
+) -> Result<Json<()>, AppError> {
     match state
         .immortal_service
         .kill_workflow(&workflow_id.to_string())
         .await
     {
-        Ok(_history) => Json(()),
+        Ok(_history) => Ok(Json(())),
         Err(e) => {
-            println!("{:#?}", e);
-            Json(())
+            tracing::error!("killing workflow {workflow_id} failed: {e:#}");
+            Err(AppError::Error(e))
         }
     }
 }
@@ -141,38 +215,45 @@ pub enum BlobEncoding {
 
 pub async fn get_blob_ref(
     State(state): State<AppState>,
-
-    Query(params): Query<BlobRef>, // this argument tells axum to parse the request body
-                                   // as JSON into a `CreateUser` type
-) -> impl IntoResponse {
-    let mut con = state.redis.get().await.unwrap();
+    Query(params): Query<BlobTarget>,
+) -> Result<Json<BlobEncoding>, AppError> {
+    let key = params.redis_key()?;
+    let mut con = state.redis.get().await?;
 
     if params.encode.unwrap_or(false) {
-        Json(BlobEncoding::String(
-            get_blob_raw::<String>(&mut con, &params.path)
-                .await
-                .unwrap(),
-        ))
+        // A blob holding non-UTF-8 payload bytes cannot be returned as a string. This used to
+        // be `.unwrap()`ed, so `encode=true` against any binary payload panicked the request.
+        let decoded = get_blob_raw::<String>(&mut con, &key).await.map_err(|_| {
+            AppError::BadRequest(
+                "this blob is not valid UTF-8; request it without encode=true".to_string(),
+            )
+        })?;
+        Ok(Json(BlobEncoding::String(Some(blob_or_404(decoded)?))))
     } else {
-        Json(BlobEncoding::Raw(
-            get_blob_raw::<Vec<u8>>(&mut con, &params.path)
-                .await
-                .unwrap(),
-        ))
+        let raw = get_blob_raw::<Vec<u8>>(&mut con, &key).await?;
+        Ok(Json(BlobEncoding::Raw(Some(blob_or_404(raw)?))))
     }
+}
+
+/// A blob can expire out from under live metadata — `history.rs` documents exactly that — so an
+/// absent blob is an ordinary outcome and gets a `404` rather than the panic it used to cause.
+fn blob_or_404<T>(blob: Option<T>) -> Result<T, AppError> {
+    blob.ok_or_else(|| AppError::NotFound("no blob at that reference".to_string()))
 }
 
 pub async fn download_blob_ref(
     State(state): State<AppState>,
+    Query(params): Query<BlobTarget>,
+) -> Result<Response, AppError> {
+    let key = params.redis_key()?;
+    let mut con = state.redis.get().await?;
 
-    Query(params): Query<BlobRef>, // this argument tells axum to parse the request body
-) -> impl IntoResponse {
-    let mut con = state.redis.get().await.unwrap();
     if params.encode.unwrap_or(false) {
-        let data = get_blob_raw::<String>(&mut con, &params.path)
-            .await
-            .unwrap();
-
+        let data = get_blob_raw::<String>(&mut con, &key).await.map_err(|_| {
+            AppError::BadRequest(
+                "this blob is not valid UTF-8; request it without encode=true".to_string(),
+            )
+        })?;
         let headers = [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             (
@@ -180,13 +261,9 @@ pub async fn download_blob_ref(
                 "attachment; filename=\"blob_ref.txt\"",
             ),
         ];
-
-        (headers, data.unwrap().into_response())
+        Ok((headers, blob_or_404(data)?).into_response())
     } else {
-        let data = get_blob_raw::<Vec<u8>>(&mut con, &params.path)
-            .await
-            .unwrap();
-
+        let data = get_blob_raw::<Vec<u8>>(&mut con, &key).await?;
         let headers = [
             (
                 header::CONTENT_TYPE,
@@ -197,27 +274,26 @@ pub async fn download_blob_ref(
                 "attachment; filename=\"blob_ref\"",
             ),
         ];
-
-        (headers, data.unwrap().into_response())
+        Ok((headers, blob_or_404(data)?).into_response())
     }
 }
 
+/// `GET /history/{id}`.
+///
+/// The error arm used to `println!` and return `Json(None)` with a `200`, which a caller could
+/// not tell from "this workflow does not exist". `auth-plan.md` §9.1 makes this a
+/// fetch-then-authorize route, so a denial has to be expressible here.
+/// An absent workflow still answers `200` with a null body — that is unchanged.
 pub async fn get_wf_history(
     State(state): State<AppState>,
     Path(workflow_id): Path<Uuid>,
-) -> impl IntoResponse {
-    let mut con = state.immortal_service.history.get_con().await.unwrap();
+) -> Result<Json<Option<WorkflowHistoryMetadataVersion>>, AppError> {
+    let mut con = state.immortal_service.history.get_con().await?;
     match WorkflowHistoryMetadata::get_opt(&mut con, &workflow_id.to_string(), true).await {
-        Ok(history) => {
-            // let mut api_histories: Vec<ApiWorkflowHistoryVersion> = vec![];
-            // for x in history {
-            //     api_histories.push(x.into());
-            // }
-            Json(history.map(|f| WorkflowHistoryMetadataVersion::V1(f)))
-        }
+        Ok(history) => Ok(Json(history.map(WorkflowHistoryMetadataVersion::V1))),
         Err(e) => {
-            println!("{}", e);
-            Json(None)
+            tracing::error!("reading history for workflow {workflow_id} failed: {e:#}");
+            Err(AppError::Error(e))
         }
     }
 }
@@ -227,12 +303,19 @@ pub async fn get_history(
 
     Query(params): Query<HistoryFilter>, // this argument tells axum to parse the request body
                                          // as JSON into a `CreateUser` type
-) -> impl IntoResponse {
-    let mut con = state.immortal_service.history.get_con().await.unwrap();
+) -> Result<Json<Vec<WorkflowHistoryMetadataVersion>>, AppError> {
+    let mut con = state.immortal_service.history.get_con().await?;
+    let limit = params
+        .limit
+        .unwrap_or(HISTORY_DEFAULT_LIMIT)
+        .clamp(1, HISTORY_MAX_LIMIT);
     match WorkflowHistoryMetadata::get_all(
         &mut con,
-        Some(100),
-        None,
+        Some(limit),
+        params.offset,
+        // No principal exists yet, so every caller is unscoped. When one does, this is the
+        // argument it narrows — and `Scope::Queues(vec![])` denies rather than permitting all.
+        &Scope::All,
         params
             .task_queues
             .map(|f| f.split(",").map(|f| f.to_string()).collect()),
@@ -247,21 +330,17 @@ pub async fn get_history(
     )
     .await
     {
-        Ok(history) => {
-            // let mut api_histories: Vec<ApiWorkflowHistoryVersion> = vec![];
-            // for x in history {
-            //     api_histories.push(x.into());
-            // }
-            Json(
-                history
-                    .into_iter()
-                    .map(|f| WorkflowHistoryMetadataVersion::V1(f))
-                    .collect::<Vec<_>>(),
-            )
-        }
+        Ok(history) => Ok(Json(
+            history
+                .into_iter()
+                .map(WorkflowHistoryMetadataVersion::V1)
+                .collect::<Vec<_>>(),
+        )),
         Err(e) => {
-            println!("{}", e);
-            Json(vec![])
+            // Previously `Json(vec![])` with a `200`, which is indistinguishable from an empty
+            // history — and, once a policy narrows this route, from a denial as well.
+            tracing::error!("listing workflow history failed: {e:#}");
+            Err(AppError::Error(e))
         }
     }
 }
@@ -350,11 +429,15 @@ pub async fn get_logs_v2(
     State(state): State<AppState>,
     Json(payload): Json<LogFilter>,
 ) -> Result<Json<TieredLogPage>, AppError> {
+    // Previously returned an empty page with a 200 for any non-Workflow variant, which a caller
+    // could not tell from "this workflow has no logs" — and, once a policy guards this route,
+    // could not tell from a denial either. The set-valued variants have no implementation on the
+    // HTTP path at all (`utils::log::fetch_log_history_from_redis`), so the honest answer is a
+    // refusal. See `docs/http-port-prerequisites.md` item 2.6.
     let FetchLogs::Workflow(workflow) = &payload.fetch_type else {
-        return Ok(Json(TieredLogPage {
-            logs: vec![],
-            next_cursor: None,
-        }));
+        return Err(AppError::BadRequest(
+            "this route accepts only a Workflow log filter".to_string(),
+        ));
     };
     let limit = payload.limit.unwrap_or(100).clamp(1, 1_000) as usize;
     let cursor = payload
@@ -397,9 +480,16 @@ pub async fn get_logs(
     State(state): State<AppState>,
     Json(payload): Json<LogFilter>, // this argument tells axum to parse the request body
 ) -> Result<Json<Vec<OwnedValue>>, AppError> {
+    // Same refusal as `get_logs_v2`: the non-Workflow arms of
+    // `fetch_log_history_from_redis` are a commented-out body and an empty match arm, so a
+    // set-valued request here has always returned an empty list with a 200.
+    if !matches!(payload.fetch_type, FetchLogs::Workflow(_)) {
+        return Err(AppError::BadRequest(
+            "this route accepts only a Workflow log filter".to_string(),
+        ));
+    }
     let redis = &state.redis;
     let mut con = redis.get().await?;
-    // let con = state.with_current_subscriber
     let logs = fetch_log_history_from_redis(
         &payload.fetch_type,
         &mut con,
