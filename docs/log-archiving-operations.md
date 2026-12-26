@@ -65,6 +65,10 @@ IMMORTAL_LOG_LOKI_URL=http://loki:3100
 Use the same values on every replica. Loki's retention now decides how long logs are kept, so
 configure it to match the product's requirement.
 
+`/logs` returns the newest lines first. It reads Redis, which keeps about 1000 lines per workflow for
+`IMMORTAL_TTL` seconds after the last one (3 days by default), and continues in Loki where Redis ends.
+If Loki can't be read and Redis has nothing to show, it answers 503. It never reads S3.
+
 Switching from S3 does not copy existing archives, and `/logs/v2` stops showing logs that are only in
 S3. Keep `IMMORTAL_LOG_ARCHIVER_ENABLED=true` until the `immortal:logs:archive:v1-*` streams are empty
 so that logs already queued still reach S3. Keep the S3 settings for as long as the bucket holds logs,

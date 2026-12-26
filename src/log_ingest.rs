@@ -21,6 +21,7 @@ use tracing::error;
 use uuid::Uuid;
 use crate::worker_state::*;
 use crate::immortal_ttl;
+use crate::utils::log::HOT_LOG_LINES;
 use serde::Serialize;
 
 pub fn log_size(log: &immortal_lib::immortal::Log) -> usize {
@@ -223,7 +224,7 @@ pub async fn persist_log(
                 if let Err(error) = connection
                     .xadd_maxlen::<_, &str, &str, _, ()>(
                         &key,
-                        StreamMaxlen::Approx(1000),
+                        StreamMaxlen::Approx(HOT_LOG_LINES),
                         "*",
                         &items,
                     )

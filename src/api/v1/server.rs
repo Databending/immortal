@@ -3,8 +3,8 @@ use crate::history::{get_blob_raw, Status as Status2};
 use crate::history_metadata::{Scope, WorkflowHistoryMetadata, WorkflowHistoryMetadataVersion};
 use crate::state::AppState;
 use crate::utils::log::{
-    delete_archived_workflow_logs, fetch_archived_workflow_logs, fetch_log_history_from_redis,
-    ARCHIVE_DELETE_PENDING_KEY,
+    delete_archived_workflow_logs, fetch_archived_workflow_logs, fetch_latest_logs,
+    fetch_log_history_from_redis, ArchiveUnavailable, ARCHIVE_DELETE_PENDING_KEY,
 };
 use redis::AsyncCommands;
 use crate::ws::FetchLogs;
@@ -482,6 +482,7 @@ pub async fn get_logs_v2(
         limit,
     )))
 }
+/// The newest lines first, from Redis and then, when Loki is the archive, from Loki.
 pub async fn get_logs(
     State(state): State<AppState>,
     Json(payload): Json<LogFilter>, // this argument tells axum to parse the request body
@@ -489,20 +490,28 @@ pub async fn get_logs(
     // Same refusal as `get_logs_v2`: the non-Workflow arms of
     // `fetch_log_history_from_redis` are a commented-out body and an empty match arm, so a
     // set-valued request here has always returned an empty list with a 200.
-    if !matches!(payload.fetch_type, FetchLogs::Workflow(_)) {
+    let FetchLogs::Workflow(workflow) = &payload.fetch_type else {
         return Err(AppError::BadRequest(
             "this route accepts only a Workflow log filter".to_string(),
         ));
-    }
-    let redis = &state.redis;
-    let mut con = redis.get().await?;
-    let logs = fetch_log_history_from_redis(
-        &payload.fetch_type,
-        &mut con,
-        &payload.limit,
-        &payload.cursor,
-    )
-    .await?;
+    };
+    let loki = if crate::logging_state::loki_is_archive() {
+        crate::loki::client()?
+    } else {
+        None
+    };
+    let mut con = state.redis.get().await?;
+    let limit = payload.limit.unwrap_or(100).max(0) as usize;
+    let logs = fetch_latest_logs(workflow, &mut con, loki, limit, payload.cursor.as_deref())
+        .await
+        .map_err(|error| {
+            if error.is::<ArchiveUnavailable>() {
+                tracing::error!("{error:#}");
+                AppError::ServiceUnavailable("the log archive (Loki) can't be read")
+            } else {
+                error.into()
+            }
+        })?;
     Ok(Json(logs))
 }
 

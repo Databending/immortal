@@ -10,10 +10,10 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 use simd_json::OwnedValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -24,6 +24,15 @@ const JOB: &str = "immortal";
 const READ_PAGE: usize = 1_000;
 /// Loki's default `creation_grace_period`: entries further in the future are refused on push.
 const FUTURE_GRACE_NS: i64 = 10 * 60 * 1_000_000_000;
+
+/// Where a line stands in its workflow's log. `ingested_at` tells apart lines of one second,
+/// because `emitted_at` has no finer precision.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LogPosition {
+    pub emitted_at: String,
+    pub ingested_at: String,
+    pub event_id: String,
+}
 
 static CLIENT: OnceLock<Result<Option<LokiClient>, String>> = OnceLock::new();
 
@@ -239,6 +248,7 @@ impl LokiClient {
         start: i64,
         end: i64,
         limit: usize,
+        direction: &str,
     ) -> Result<Vec<(i64, String)>> {
         let response = self
             .request(reqwest::Method::GET, "/loki/api/v1/query_range")
@@ -247,7 +257,7 @@ impl LokiClient {
                 ("start", &start.to_string()),
                 ("end", &end.to_string()),
                 ("limit", &limit.to_string()),
-                ("direction", "forward"),
+                ("direction", direction),
             ])
             .send()
             .await?;
@@ -272,6 +282,119 @@ impl LokiClient {
                     .context("invalid Loki entry")
             })
             .collect()
+    }
+
+    fn filtered_query(
+        &self,
+        workflow_id: &str,
+        activity_id: Option<&str>,
+        activity_run_id: Option<&str>,
+    ) -> String {
+        let mut query = workflow_query(&self.namespace, workflow_id);
+        for (key, id) in [("activity_id", activity_id), ("activity_run_id", activity_run_id)] {
+            if let Some(id) = id {
+                query.push_str(&format!(" |= {}", quote(&format!("\"{key}\":{}", quote(id)))));
+            }
+        }
+        query
+    }
+
+    /// The newest `limit` logs, newest first: from the `from` line on, none emitted after
+    /// `not_after`, and without the events in `seen`.
+    pub async fn fetch_latest(
+        &self,
+        workflow: &crate::ws::FetchWorkflowLogs,
+        limit: usize,
+        from: Option<&LogPosition>,
+        not_after: Option<&str>,
+        seen: &HashSet<String>,
+    ) -> Result<Vec<(LogPosition, OwnedValue)>> {
+        tokio::time::timeout(
+            self.request_timeout,
+            self.fetch_latest_pages(workflow, limit, from, not_after, seen),
+        )
+        .await
+        .context("Loki read timed out")?
+    }
+
+    async fn fetch_latest_pages(
+        &self,
+        workflow: &crate::ws::FetchWorkflowLogs,
+        limit: usize,
+        from: Option<&LogPosition>,
+        not_after: Option<&str>,
+        seen: &HashSet<String>,
+    ) -> Result<Vec<(LogPosition, OwnedValue)>> {
+        let workflow_id = workflow.workflow_id.as_str();
+        let (activity_id, run_id) = (workflow.activity_id.as_deref(), workflow.run_id.as_deref());
+        let query = self.filtered_query(workflow_id, activity_id, run_id);
+        let now = Utc::now();
+        let start = (now - self.lookback)
+            .timestamp_nanos_opt()
+            .context("lookback out of range")?;
+        // Loki leaves `end` itself out.
+        let mut end = now.timestamp_nanos_opt().context("clock out of range")? + FUTURE_GRACE_NS;
+        for bound in [from.map(|from| from.emitted_at.as_str()), not_after] {
+            if let Some(bound) = bound.and_then(timestamp_ns) {
+                end = end.min(bound + 1);
+            }
+        }
+        let mut page_size = READ_PAGE.min(self.max_query_entries);
+        let mut logs: Vec<(LogPosition, OwnedValue)> = Vec::new();
+
+        while start < end {
+            let page = self.query_page(&query, start, end, page_size, "backward").await?;
+            // As in `fetch_pages`: a full page may have cut its last timestamp, here the oldest.
+            let mut accept_after = i64::MIN;
+            let full = page.len() >= page_size;
+            if full {
+                let oldest = page.iter().map(|(timestamp, _)| *timestamp).min().unwrap_or(start);
+                let newest = page.iter().map(|(timestamp, _)| *timestamp).max().unwrap_or(start);
+                if oldest < newest {
+                    accept_after = oldest;
+                    end = oldest + 1;
+                } else if page_size < self.max_query_entries {
+                    page_size = self.max_query_entries;
+                    continue;
+                } else {
+                    tracing::warn!(
+                        "workflow {workflow_id} has at least {page_size} Loki logs with one timestamp; some are omitted"
+                    );
+                    end = oldest;
+                }
+            }
+            for (timestamp, line) in page {
+                if timestamp <= accept_after {
+                    continue;
+                }
+                let Ok(envelope) = serde_json::from_str::<JsonValue>(&line) else {
+                    continue;
+                };
+                let field = |name: &str| envelope.get(name).and_then(JsonValue::as_str);
+                let text = |name: &str| field(name).unwrap_or_default().to_owned();
+                let position = LogPosition {
+                    emitted_at: text("emitted_at"),
+                    ingested_at: text("ingested_at"),
+                    event_id: text("event_id"),
+                };
+                if field("workflow_id") != Some(workflow_id)
+                    || activity_id.is_some_and(|id| field("activity_id") != Some(id))
+                    || run_id.is_some_and(|id| field("activity_run_id") != Some(id))
+                    || from.is_some_and(|from| position > *from)
+                    || seen.contains(&position.event_id)
+                {
+                    continue;
+                }
+                logs.push((position, simd_json::from_slice(&mut line.into_bytes())?));
+            }
+            logs.sort_by(|left, right| right.0.cmp(&left.0));
+            logs.dedup_by(|left, right| left.0 == right.0);
+            if !full || logs.len() >= limit {
+                break;
+            }
+        }
+        logs.truncate(limit);
+        Ok(logs)
     }
 
     /// The first `limit` logs after the cursor, ordered by `(emitted_at, event_id)`.
@@ -299,12 +422,7 @@ impl LokiClient {
         activity_id: Option<&str>,
         activity_run_id: Option<&str>,
     ) -> Result<Vec<OwnedValue>> {
-        let mut query = workflow_query(&self.namespace, workflow_id);
-        for (key, id) in [("activity_id", activity_id), ("activity_run_id", activity_run_id)] {
-            if let Some(id) = id {
-                query.push_str(&format!(" |= {}", quote(&format!("\"{key}\":{}", quote(id)))));
-            }
-        }
+        let query = self.filtered_query(workflow_id, activity_id, activity_run_id);
         let now = Utc::now();
         let end = now.timestamp_nanos_opt().context("clock out of range")? + FUTURE_GRACE_NS;
         let oldest = (now - self.lookback)
@@ -318,7 +436,7 @@ impl LokiClient {
         let mut logs: Vec<((String, String), OwnedValue)> = Vec::new();
 
         while start < end {
-            let page = self.query_page(&query, start, end, page_size).await?;
+            let page = self.query_page(&query, start, end, page_size, "forward").await?;
             // Loki orders by timestamp only, so a full page may have cut its last timestamp
             // short. Hold that timestamp back and read it again at the start of the next page.
             let mut accept_before = i64::MAX;
@@ -479,7 +597,10 @@ pub(crate) mod tests {
         async fn query(
             State(state): State<Self>,
             Query(params): Query<HashMap<String, String>>,
-        ) -> Json<JsonValue> {
+        ) -> Result<Json<JsonValue>, StatusCode> {
+            if let Some(status) = *state.fail_with.lock().unwrap() {
+                return Err(status);
+            }
             let number = |name: &str| params[name].parse::<i64>().unwrap();
             let mut lines: Vec<_> = state
                 .lines
@@ -490,15 +611,18 @@ pub(crate) mod tests {
                 .cloned()
                 .collect();
             lines.sort_by_key(|(timestamp, _)| *timestamp);
+            if params["direction"] == "backward" {
+                lines.reverse();
+            }
             lines.truncate(number("limit") as usize);
             let values: Vec<_> = lines
                 .into_iter()
                 .map(|(timestamp, line)| json!([timestamp.to_string(), line]))
                 .collect();
             state.queries.lock().unwrap().push(params);
-            Json(json!({"status": "success", "data": {
+            Ok(Json(json!({"status": "success", "data": {
                 "resultType": "streams", "result": [{"stream": {}, "values": values}],
-            }}))
+            }})))
         }
 
         async fn delete(
