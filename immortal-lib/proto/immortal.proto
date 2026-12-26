@@ -296,6 +296,9 @@ message RegisterImmortalWorkerV1 {
   string instance_id = 10;
   repeated RunningWorkflow running_workflows = 11;
   repeated RunningActivity running_activities = 12;
+  // The worker obeys ImmortalWorkerActionV1.set_activity_capacity. Workers built before that
+  // existed fail activities beyond the capacity they started with.
+  bool accepts_activity_capacity = 13;
 }
 
 message RegisteredWorkflow {
@@ -341,6 +344,8 @@ message ImmortalWorkerActionV1 {
     string check_workflow = 10;
     string timeout_activity = 11;
     string sleep_workflow = 12;
+    // How many activities the server may run on this worker at once, from now on.
+    int32 set_activity_capacity = 13;
   }
 }
 

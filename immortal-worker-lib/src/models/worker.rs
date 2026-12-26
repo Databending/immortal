@@ -687,6 +687,9 @@ impl Worker {
                         )
                         .await;
                     }
+                    Some(Action::SetActivityCapacity(capacity)) => {
+                        self.server_channel.set_activity_capacity(capacity);
+                    }
                     Some(Action::StartCall(call)) => {
                         self.start_call(
                             &call.call_type,
@@ -750,6 +753,7 @@ impl Worker {
             instance_id: self.instance_id.to_string(),
             workflow_capacity: self.workflow_capacity,
             activity_capacity: self.activity_capacity,
+            accepts_activity_capacity: true,
             task_queue: self.task_queue.clone(),
             worker_id: self.workery_key.clone(),
             worker_type: self.task_queue.clone(),

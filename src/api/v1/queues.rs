@@ -337,25 +337,25 @@ pub async fn get_queue(
 pub async fn pause_queue(
     State(state): State<AppState>,
     Path(task_queue): Path<String>,
-) -> Json<PauseResponse> {
-    let changed = state.immortal_service.pause_task_queue(&task_queue).await;
-    Json(PauseResponse {
+) -> Result<Json<PauseResponse>, AppError> {
+    let changed = state.immortal_service.pause_task_queue(&task_queue).await?;
+    Ok(Json(PauseResponse {
         name: task_queue,
         paused: true,
         changed,
-    })
+    }))
 }
 
 pub async fn resume_queue(
     State(state): State<AppState>,
     Path(task_queue): Path<String>,
-) -> Json<PauseResponse> {
-    let changed = state.immortal_service.resume_task_queue(&task_queue).await;
-    Json(PauseResponse {
+) -> Result<Json<PauseResponse>, AppError> {
+    let changed = state.immortal_service.resume_task_queue(&task_queue).await?;
+    Ok(Json(PauseResponse {
         name: task_queue,
         paused: false,
         changed,
-    })
+    }))
 }
 
 pub async fn purge_queue(

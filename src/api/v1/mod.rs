@@ -30,6 +30,8 @@ pub fn router() -> Router<AppState> {
         .route("/history/{id}", delete(server::delete_history))
         .route("/history/{id}", get(server::get_wf_history))
         .route("/workers", get(server::get_workers))
+        // Pause a worker or change its limits.
+        .route("/workers/{id}", patch(server::update_worker))
         .route("/crons", get(cron::get_crons))
         .route("/crons", post(cron::create_cron))
         .route("/crons/{id}", delete(cron::delete_cron))

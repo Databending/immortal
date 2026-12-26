@@ -450,6 +450,9 @@ impl Immortal for ImmortalService {
         let (tx, rx) = mpsc::channel(100);
 
         {
+            // Taken before `workers`, as in `update_worker`, so a change made while this worker
+            // registers is either already here or applied to it afterwards.
+            let worker_settings = self.worker_settings.lock().await;
             let mut workers = self.workers.write().await;
 
             // let worker_ids = workers.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
@@ -493,25 +496,35 @@ impl Immortal for ImmortalService {
                     )
                 })
                 .collect();
-            workers.insert(
-                worker_instance_id,
-                RegisteredWorker {
-                    // metrics_stream,
-                    registered_on: Utc::now(),
-                    activity_capacity: worker_details.activity_capacity,
-                    task_queue: worker_details.task_queue,
-                    workflow_capacity: worker_details.workflow_capacity,
-                    _incoming: handle,
-                    tx: tx.clone(),
-                    worker_id: worker_details.worker_id.clone(),
-                    registered_workflows,
-                    registered_activities,
-                    _registered_calls: registered_calls,
-                    max_activity_capacity: worker_details.activity_capacity,
-                    max_workflow_capacity: worker_details.workflow_capacity,
-                    instance_id: worker_instance_id.clone(),
-                },
-            );
+            let mut worker = RegisteredWorker {
+                // metrics_stream,
+                registered_on: Utc::now(),
+                activity_capacity: worker_details.activity_capacity,
+                task_queue: worker_details.task_queue,
+                workflow_capacity: worker_details.workflow_capacity,
+                _incoming: handle,
+                tx: tx.clone(),
+                worker_id: worker_details.worker_id.clone(),
+                registered_workflows,
+                registered_activities,
+                _registered_calls: registered_calls,
+                max_activity_capacity: worker_details.activity_capacity,
+                max_workflow_capacity: worker_details.workflow_capacity,
+                configured_activity_capacity: worker_details.activity_capacity,
+                configured_workflow_capacity: worker_details.workflow_capacity,
+                accepts_activity_capacity: worker_details.accepts_activity_capacity,
+                paused: false,
+                instance_id: worker_instance_id.clone(),
+            };
+            if let Some(settings) = worker_settings.get(&worker.key()) {
+                // Queued ahead of any activity, as nothing is dispatched before the insert.
+                match worker.send_activity_capacity(settings) {
+                    Ok(()) => worker.apply(settings),
+                    Err(e) => error!("not applying the settings of {}: {e}", worker.worker_id),
+                }
+            }
+            workers.insert(worker_instance_id, worker);
+            drop(worker_settings);
             // 1) WE FIRST NEED TO CHECK IF THE WORKFLOW EXISTS IN THE DATABASE
             // 2) WE NEED TO SEE IF THE WORKFLOW HAS BEEN SETTLED
             // 2.1) IF THE WORKFLOW HAS BEEN SETTLED. SEND A KILL COMMAND

@@ -1,5 +1,7 @@
 use crate::alerting::{AlertEventV1, Alerting};
 use crate::cron::CronManager;
+use crate::dispatch_settings::{self, WorkerKey, WorkerSettings, WorkerSettingsChange};
+use crate::error::AppError;
 use crate::history::{self, workflow_output_key, History};
 use crate::history::{
     get_blob_raw, payload_to_blob_ref, run_output_blob_key, ActivityHistory, ActivityRun,
@@ -130,6 +132,10 @@ pub struct ImmortalService {
     /// Pausing only stops *dispatch*: enqueueing still works and already-running
     /// workflows and activities run to completion.
     pub paused_task_queues: Arc<RwLock<HashSet<String>>>,
+    /// What operators set per worker. Held for the whole of any change to it or to
+    /// `paused_task_queues`, so Redis and memory change in the same order.
+    /// Lock order: this, then `workers`.
+    pub worker_settings: Arc<Mutex<HashMap<WorkerKey, WorkerSettings>>>,
     pub workflow_queue: Arc<
         Mutex<
             HashMap<
@@ -268,6 +274,7 @@ impl ImmortalService {
             workflow_queue: Arc::new(Mutex::new(HashMap::new())),
             workflow_notify: Arc::new(Notify::new()),
             paused_task_queues: Arc::new(RwLock::new(HashSet::new())),
+            worker_settings: Arc::new(Mutex::new(HashMap::new())),
             activity_notify: Arc::new(Notify::new()),
             call_notify: Arc::new(Notify::new()),
             activity_queue: Arc::new(Mutex::new(HashMap::new())),
@@ -1590,6 +1597,10 @@ impl ImmortalService {
                 }
                 requeued = false;
 
+                // Queues whose next item no worker can take right now. Left alone for the rest of
+                // this pass, so that one of them does not hold up every other queue.
+                let mut no_worker: HashSet<String> = HashSet::new();
+
                 // Drain until no more items (so one notify can process many)
                 loop {
                     // ---- POP ONE ITEM (hold lock briefly) ----
@@ -1614,7 +1625,7 @@ impl ImmortalService {
                         // NOTE: this is "first non-empty". If you want fairness, add RR cursor later.
                         for (queue_name, q) in activity_queues.iter_mut() {
                             // A paused queue keeps its entries and is simply not drained.
-                            if paused.contains(queue_name) {
+                            if paused.contains(queue_name) || no_worker.contains(queue_name) {
                                 continue;
                             }
                             if let Some(item) = q.pop_front() {
@@ -1936,6 +1947,7 @@ impl ImmortalService {
                             .iter()
                             .filter(|(_, worker)| {
                                 worker.task_queue == queue_name
+                                    && !worker.paused
                                     && worker
                                         .registered_activities
                                         .contains_key(&activity_options.activity_type)
@@ -1970,7 +1982,8 @@ impl ImmortalService {
                         // Don't hot loop; rely on worker registration / capacity frees to notify,
                         // and on the retry tick if neither ever comes.
                         requeued = true;
-                        break;
+                        no_worker.insert(queue_name);
+                        continue;
                     }
 
                     let random_index = rand::rng().random_range(0..available_workers.len());
@@ -2168,6 +2181,9 @@ impl ImmortalService {
                 }
                 requeued = false;
 
+                // As for activities: these do not hold up the other queues.
+                let mut no_worker: HashSet<String> = HashSet::new();
+
                 loop {
                     // ---- pop one workflow item under lock ----
                     let popped: Option<(
@@ -2185,7 +2201,7 @@ impl ImmortalService {
 
                         for (queue_name, q) in queues.iter_mut() {
                             // A paused queue keeps its entries and is simply not drained.
-                            if paused.contains(queue_name) {
+                            if paused.contains(queue_name) || no_worker.contains(queue_name) {
                                 continue;
                             }
                             while let Some(item) = q.pop_front() {
@@ -2259,6 +2275,7 @@ impl ImmortalService {
                             .iter()
                             .filter(|(_, w)| {
                                 w.task_queue == queue_name
+                                    && !w.paused
                                     && w.registered_workflows
                                         .contains_key(&workflow_options.workflow_type)
                                     && w.workflow_capacity > 0
@@ -2268,7 +2285,7 @@ impl ImmortalService {
                     };
 
                     if available_workers.is_empty() {
-                        // requeue and stop draining this tick
+                        // requeue and leave this queue alone for the rest of the pass
                         {
                             let mut queues = workflow_queue.lock().await;
                             queues
@@ -2277,7 +2294,8 @@ impl ImmortalService {
                                 .push_front(Box::new((workflow_id, client_opts, sender)));
                         }
                         requeued = true;
-                        break;
+                        no_worker.insert(queue_name);
+                        continue;
                     }
 
                     let chosen = rand::rng().random_range(0..available_workers.len());
@@ -2602,28 +2620,107 @@ impl ImmortalService {
     // `kill_workflow` / `kill_activity` instead.
     // -----------------------------------------------------------------
 
+    /// Read back what operators had set. Has to run before anything is dispatched or registered,
+    /// or a queue that was paused would start again.
+    pub async fn load_dispatch_settings(&self) -> anyhow::Result<()> {
+        let mut settings = self.worker_settings.lock().await;
+        let mut con = self.redis_pool.get().await?;
+        let (paused, workers) = dispatch_settings::load(&mut *con).await?;
+        *self.paused_task_queues.write().await = paused;
+        *settings = workers;
+        Ok(())
+    }
+
     /// Stop dispatching `task_queue`. Returns false when it was already paused.
     ///
     /// Pausing only holds back dispatch: callers can still enqueue onto the queue,
     /// and workflows and activities already running continue to completion.
-    pub async fn pause_task_queue(&self, task_queue: &str) -> bool {
-        self.paused_task_queues
+    pub async fn pause_task_queue(&self, task_queue: &str) -> anyhow::Result<bool> {
+        let _changing = self.worker_settings.lock().await;
+        let mut con = self.redis_pool.get().await?;
+        dispatch_settings::save_queue_paused(&mut *con, task_queue, true).await?;
+        Ok(self
+            .paused_task_queues
             .write()
             .await
-            .insert(task_queue.to_string())
+            .insert(task_queue.to_string()))
     }
 
     /// Resume dispatching `task_queue`. Returns false when it was not paused.
     ///
     /// Both dispatchers are woken: they skipped this queue for as long as it was
     /// paused, and nothing else is obliged to notify them once it is eligible again.
-    pub async fn resume_task_queue(&self, task_queue: &str) -> bool {
+    pub async fn resume_task_queue(&self, task_queue: &str) -> anyhow::Result<bool> {
+        let _changing = self.worker_settings.lock().await;
+        let mut con = self.redis_pool.get().await?;
+        dispatch_settings::save_queue_paused(&mut *con, task_queue, false).await?;
         let resumed = self.paused_task_queues.write().await.remove(task_queue);
         if resumed {
             self.workflow_notify.notify_one();
             self.activity_notify.notify_one();
         }
-        resumed
+        Ok(resumed)
+    }
+
+    /// Pause a connected worker, resume it, or change its limits. In force at once, and again
+    /// whenever a worker with the same task queue and `worker_id` connects.
+    pub async fn update_worker(
+        &self,
+        instance_id: &Uuid,
+        change: &WorkerSettingsChange,
+    ) -> Result<(), AppError> {
+        let mut all = self.worker_settings.lock().await;
+        let (key, next) = {
+            let workers = self.workers.read().await;
+            let key = workers
+                .get(instance_id)
+                .ok_or_else(|| AppError::NotFound(format!("no worker {instance_id} is connected")))?
+                .key();
+            let next = all
+                .get(&key)
+                .cloned()
+                .unwrap_or_default()
+                .with(change)
+                .map_err(AppError::BadRequest)?;
+
+            let same = || workers.values().filter(|worker| worker.key() == key);
+            if let Some(Some(limit)) = change.max_activity_capacity {
+                if let Some(worker) = same().find(|worker| {
+                    !worker.accepts_activity_capacity && limit > worker.configured_activity_capacity
+                }) {
+                    return Err(AppError::BadRequest(format!(
+                        "{} was built with an older worker library, which can't go above the {} \
+                         activities it started with",
+                        worker.worker_id, worker.configured_activity_capacity
+                    )));
+                }
+            }
+            // Before the limit is raised here, so the worker has room for what follows. If saving
+            // then fails, it only has room it is never asked to use.
+            for worker in same() {
+                worker
+                    .send_activity_capacity(&next)
+                    .map_err(AppError::ServiceUnavailable)?;
+            }
+            (key, next)
+        };
+
+        let mut con = self.redis_pool.get().await?;
+        dispatch_settings::save_worker(&mut *con, &key, &next).await?;
+
+        for worker in self.workers.write().await.values_mut() {
+            if worker.key() == key {
+                worker.apply(&next);
+            }
+        }
+        if next == WorkerSettings::default() {
+            all.remove(&key);
+        } else {
+            all.insert(key, next);
+        }
+        self.workflow_notify.notify_one();
+        self.activity_notify.notify_one();
+        Ok(())
     }
 
     pub async fn is_task_queue_paused(&self, task_queue: &str) -> bool {

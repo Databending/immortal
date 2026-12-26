@@ -13,6 +13,7 @@ pub mod alerting;
 pub mod api;
 pub mod auth;
 pub mod cron;
+pub mod dispatch_settings;
 pub mod error;
 pub mod grpc;
 pub mod history;

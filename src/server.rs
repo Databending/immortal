@@ -199,6 +199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // let _ = immortal_service.orphaned_workflows().await;
 
+    immortal_service.load_dispatch_settings().await?;
     immortal_service.clone().resurrect();
     immortal_service.workflow_queue_thread();
     immortal_service.activity_queue_thread();

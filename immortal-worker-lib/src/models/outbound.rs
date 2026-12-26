@@ -152,6 +152,8 @@ impl<T> LatestByActivity<T> {
 
 #[derive(Default)]
 struct OutboundState {
+    /// How many activities may run at once. Starts at the limit of the same name.
+    activity_records: usize,
     active_runs: HashMap<String, ActiveRun>,
     control: VecDeque<ImmortalServerActionV1>,
     heartbeats: LatestByActivity<ActivityHeartbeatV1>,
@@ -208,7 +210,10 @@ pub(crate) fn outbound_channel(
 ) -> (WorkerOutboundSender, WorkerOutboundReceiver) {
     let inner = Arc::new(OutboundInner {
         limits,
-        state: Mutex::new(OutboundState::default()),
+        state: Mutex::new(OutboundState {
+            activity_records: limits.activity_records,
+            ..Default::default()
+        }),
         notify: Notify::new(),
         stats: OutboundStats::default(),
     });
@@ -263,6 +268,13 @@ impl WorkerOutboundSender {
         }
     }
 
+    /// Make room for this many activities at once. Those already running keep their place.
+    pub(crate) fn set_activity_capacity(&self, capacity: i32) {
+        if let Ok(capacity @ 1..) = usize::try_from(capacity) {
+            lock(&self.inner.state).activity_records = capacity;
+        }
+    }
+
     pub(crate) fn start_activity(
         &self,
         activity_id: &str,
@@ -272,7 +284,7 @@ impl WorkerOutboundSender {
     ) -> bool {
         let mut state = lock(&self.inner.state);
         if !state.active_runs.contains_key(activity_id)
-            && state.active_runs.len() >= self.inner.limits.activity_records
+            && state.active_runs.len() >= state.activity_records
         {
             return false;
         }
@@ -347,10 +359,11 @@ impl WorkerOutboundSender {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let activity_records = state.activity_records;
         if matches!(
             state
                 .heartbeats
-                .insert(key, heartbeat, self.inner.limits.activity_records),
+                .insert(key, heartbeat, activity_records),
             LatestInsert::Full(_)
         ) {
             self.inner
@@ -480,9 +493,10 @@ impl WorkerOutboundSender {
             return;
         }
 
+        let activity_records = state.activity_records;
         match state
             .activity_logs
-            .insert(activity_id, log, self.inner.limits.activity_records)
+            .insert(activity_id, log, activity_records)
         {
             LatestInsert::Inserted => {
                 state.activity_log_bytes = next_bytes;
@@ -895,5 +909,21 @@ mod tests {
         assert_eq!(action_kind(rx.try_recv().unwrap()), "heartbeat");
         assert_eq!(action_kind(rx.try_recv().unwrap()), "log");
         assert!(rx.try_recv().is_none());
+    }
+
+    #[test]
+    fn raising_the_activity_capacity_makes_room_for_more() {
+        let (tx, _rx) = outbound_channel(limits());
+        assert!(tx.start_activity("act-1", "run-1", "wf-1", 1));
+        assert!(tx.start_activity("act-2", "run-1", "wf-1", 1));
+        assert!(!tx.start_activity("act-3", "run-1", "wf-1", 1));
+        tx.set_activity_capacity(3);
+        assert!(tx.start_activity("act-3", "run-1", "wf-1", 1));
+        assert!(!tx.start_activity("act-4", "run-1", "wf-1", 1));
+        // Nonsense changes nothing.
+        tx.set_activity_capacity(0);
+        tx.set_activity_capacity(-1);
+        assert!(tx.start_activity("act-3", "run-2", "wf-1", 1));
+        assert!(!tx.start_activity("act-4", "run-1", "wf-1", 1));
     }
 }

@@ -10,7 +10,7 @@ use redis::AsyncCommands;
 use crate::ws::FetchLogs;
 use crate::{ActivitySchema, WfSchema};
 use axum::extract::Path;
-use axum::http::header;
+use axum::http::{header, StatusCode};
 use axum::{
     extract::{Query, State},
     response::{IntoResponse, Response},
@@ -56,6 +56,12 @@ struct Worker {
     workflow_capacity: i32,
     max_activity_capacity: i32,
     max_workflow_capacity: i32,
+    /// What it registered with, in force unless someone set another limit.
+    configured_activity_capacity: i32,
+    configured_workflow_capacity: i32,
+    /// False if its activity limit can only be lowered.
+    accepts_activity_capacity: bool,
+    paused: bool,
 }
 
 //struct StrippedActivityQueue(HashMap<String, Vec<(String, RequestStartActivityOptionsV1)>>);
@@ -522,12 +528,25 @@ pub async fn get_workers(
             workflow_capacity: worker.workflow_capacity,
             max_activity_capacity: worker.max_activity_capacity,
             max_workflow_capacity: worker.max_workflow_capacity,
+            configured_activity_capacity: worker.configured_activity_capacity,
+            configured_workflow_capacity: worker.configured_workflow_capacity,
+            accepts_activity_capacity: worker.accepts_activity_capacity,
+            paused: worker.paused,
         });
     }
 
     // this will be converted into a JSON response
     // with a status code of `201 Created`
     Json(registered_workers)
+}
+
+pub async fn update_worker(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(change): Json<crate::dispatch_settings::WorkerSettingsChange>,
+) -> Result<StatusCode, AppError> {
+    state.immortal_service.update_worker(&id, &change).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn get_logging_metrics() -> Json<crate::LoggingMetricsSnapshot> {
