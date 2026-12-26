@@ -524,7 +524,13 @@ none of the amendments are in this document's gift:
 `mtls-plan.md` and [decision 0001](decisions/0001-worker-plane-identity.md) cover the gRPC worker
 plane and share only the `Identity` and `authorize()` substrate that D4 assigns to `auth-plan.md`.
 
-Decision 0001's D1 (Cedar) and D3 (`tenant`) are decided, not open. One consequence for 2.5: D3 makes
+[`authorization-plan.md`](authorization-plan.md) now owns `auth-plan.md` §9 and §16, so the §9.2
+amendment above is carried into that document's §6 catalog rather than back into `auth-plan.md`. Item
+2.5's `Scope`/`EffectiveQueues` work is the floor the pending `queue-scoping-plan.md` builds on; the
+authorization layer itself needs none of it, because it builds no resource.
+
+Decision 0001's D1 (Cedar) is **reopened** by [decision 0002](decisions/0002-deployment-tiers.md) D9,
+which parks the engine choice; D3 (`tenant`) is decided, not open. One consequence for 2.5: D3 makes
 `tenant` the scope axis, and `tenant` appears nowhere in the workflow data layer —
 `WorkflowHistoryMetadata` ([history_metadata.rs:32-47](../src/history_metadata.rs#L32)) carries
 `task_queue` and `worker_id` but no tenant, and the Lua filters on neither. 2.5 therefore builds

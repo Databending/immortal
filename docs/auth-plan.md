@@ -1,6 +1,13 @@
 # Immortal Authentication and Authorization Plan
 
-**Status:** proposed
+**Status:** partially superseded, partially implemented.
+
+> **Its authorization half is replaced by [`authorization-plan.md`](authorization-plan.md)** —
+> §9, §10, §14, §16, §18 wholesale, plus §6 and the Cedar halves of §12 and §13. That document's §2
+> carries the complete per-section disposition of this one; read it before implementing anything
+> from §9 onward. The **authentication** half (§7 identity, §8 the verifier) is implemented as of
+> `cffe301`, so §2 "What exists today" is stale. §11 is resolved by
+> [`http-port-prerequisites.md`](http-port-prerequisites.md).
 
 **Audience:** maintainers of the Immortal server, the API/UI, and deployment infrastructure.
 

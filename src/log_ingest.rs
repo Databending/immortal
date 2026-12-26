@@ -5,6 +5,7 @@
 //! See `docs/http-port-prerequisites.md` item 2.1.
 
 
+use crate::log_archiver;
 use crate::logging_state::*;
 use regex::Regex;
 use chrono::DateTime;
@@ -159,7 +160,8 @@ pub async fn persist_log(
     let archive_config = *LOG_ARCHIVE_CONFIG
         .get()
         .expect("log archive configuration initialized at startup");
-    let archive_payload = archive_config.enabled.then(|| serde_json::to_string(&ArchiveLogEnvelope {
+    let archive_stream = archive_config.stream();
+    let archive_payload = archive_stream.map(|_| serde_json::to_string(&ArchiveLogEnvelope {
         schema_version: 1,
         event_id: event_id.clone(),
         namespace: std::env::var("IMMORTAL_NAMESPACE").unwrap_or_else(|_| "default".into()),
@@ -191,9 +193,11 @@ pub async fn persist_log(
         match redis_pool.get().await {
             Ok(mut connection) => {
                 let key = format!("immortal:logs:{}", log.workflow_id);
-                if let Some(archive_payload) = archive_payload.as_ref() {
-                    let archive_key = format!(
-                        "immortal:logs:archive:v1-s{}:{{{:02}}}",
+                if let Some((archive_stream, archive_payload)) =
+                    archive_stream.zip(archive_payload.as_ref())
+                {
+                    let archive_key = log_archiver::archive_key(
+                        archive_stream,
                         archive_config.shards,
                         archive_shard(&log.workflow_id),
                     );

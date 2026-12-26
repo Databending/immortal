@@ -254,6 +254,38 @@ pub async fn delete_workflow_logs_from_s3(workflow_id: &str) -> anyhow::Result<(
     Ok(())
 }
 
+/// Read one workflow's logs from the archive in use: Loki when it is enabled, otherwise S3.
+pub async fn fetch_archived_workflow_logs(
+    workflow_id: &str,
+    limit: usize,
+    after: Option<(&str, &str)>,
+    activity_id: Option<&str>,
+    activity_run_id: Option<&str>,
+) -> anyhow::Result<Vec<OwnedValue>> {
+    if !crate::logging_state::loki_is_archive() {
+        return fetch_workflow_logs_from_s3(workflow_id, limit, after, activity_id, activity_run_id)
+            .await;
+    }
+    let Some(loki) = crate::loki::client()? else {
+        anyhow::bail!("IMMORTAL_LOG_LOKI_URL is not set");
+    };
+    loki.fetch_workflow_logs(workflow_id, limit, after, activity_id, activity_run_id)
+        .await
+}
+
+/// Delete one workflow's logs from every configured archive, not only the one in use: after a
+/// switch, the other still holds older logs.
+///
+/// Loki goes last: each call there queues a new compactor job, so an S3 failure that is being
+/// retried must not add another one every time.
+pub async fn delete_archived_workflow_logs(workflow_id: &str) -> anyhow::Result<()> {
+    delete_workflow_logs_from_s3(workflow_id).await?;
+    if let Some(loki) = crate::loki::client()? {
+        loki.delete_workflow_logs(workflow_id).await?;
+    }
+    Ok(())
+}
+
 pub const ARCHIVE_DELETE_PENDING_KEY: &str = "immortal:logs:archive:delete-pending:v1";
 
 /// Retry durable archive deletion requests. The tombstone is removed only after every currently
@@ -269,7 +301,7 @@ pub async fn reconcile_archive_deletions(pool: bb8::Pool<RedisConnectionManager>
         match workflow_ids {
             Ok(ids) => {
                 for workflow_id in ids {
-                    match delete_workflow_logs_from_s3(&workflow_id).await {
+                    match delete_archived_workflow_logs(&workflow_id).await {
                         Ok(()) => match pool.get().await {
                             Ok(mut connection) => {
                                 if let Err(error) = connection

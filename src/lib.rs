@@ -20,6 +20,7 @@ pub mod history_metadata;
 pub mod log_archiver;
 pub mod log_ingest;
 pub mod logging_state;
+pub mod loki;
 pub mod metrics;
 pub mod models;
 pub mod service;

@@ -43,6 +43,8 @@ pub static LOGGING_METRICS: LoggingMetrics = LoggingMetrics {
 pub struct LoggingMetricsSnapshot {
     archive_producer_enabled: bool,
     archiver_running: bool,
+    loki_enabled: bool,
+    loki_shipper_running: bool,
     progress_accepted: u64,
     oversized_dropped: u64,
     worker_budget_dropped: u64,
@@ -59,8 +61,10 @@ pub fn logging_metrics_snapshot() -> LoggingMetricsSnapshot {
     LoggingMetricsSnapshot {
         archive_producer_enabled: LOG_ARCHIVE_CONFIG
             .get()
-            .is_some_and(|config| config.enabled),
+            .is_some_and(|config| config.stream().is_some()),
         archiver_running: log_archiver::is_running(),
+        loki_enabled: loki_is_archive(),
+        loki_shipper_running: log_archiver::is_loki_running(),
         progress_accepted: LOGGING_METRICS.progress_accepted.load(Ordering::Relaxed),
         oversized_dropped: LOGGING_METRICS.oversized_dropped.load(Ordering::Relaxed),
         worker_budget_dropped: LOGGING_METRICS.worker_budget_dropped.load(Ordering::Relaxed),
@@ -94,9 +98,30 @@ pub struct ServerLogLimits {
 
 #[derive(Clone, Copy)]
 pub struct LogArchiveConfig {
+    /// Archive to S3. Ignored when `loki_enabled` is set.
     pub enabled: bool,
+    /// Archive to Loki instead of S3, for both writes and reads.
+    pub loki_enabled: bool,
     pub shards: usize,
     pub max_records_per_shard: usize,
+}
+
+impl LogArchiveConfig {
+    /// The one handoff stream family new logs go to, or `None` when archival is off.
+    pub fn stream(&self) -> Option<&'static str> {
+        if self.loki_enabled {
+            Some(log_archiver::LOKI_STREAM)
+        } else {
+            self.enabled.then_some(log_archiver::S3_STREAM)
+        }
+    }
+}
+
+/// Whether Loki, rather than S3, is the archive that `/logs/v2` reads.
+pub fn loki_is_archive() -> bool {
+    LOG_ARCHIVE_CONFIG
+        .get()
+        .is_some_and(|config| config.loki_enabled)
 }
 
 pub fn env_bool(name: &str, default: bool) -> Result<bool, String> {
@@ -115,6 +140,7 @@ pub fn log_archive_config() -> Result<LogArchiveConfig, String> {
         // Archival is opt-in. Enabling a producer without deploying the consumer used to create
         // an unbounded Redis stream, so rollout must be an explicit operational decision.
         enabled: env_bool("IMMORTAL_LOG_ARCHIVE_ENABLED", false)?,
+        loki_enabled: env_bool("IMMORTAL_LOG_LOKI_ENABLED", false)?,
         shards: required_limit("IMMORTAL_LOG_ARCHIVE_SHARDS", DEFAULT_LOG_ARCHIVE_SHARDS)?,
         max_records_per_shard: required_limit(
             "IMMORTAL_LOG_ARCHIVE_MAX_RECORDS_PER_SHARD",
@@ -158,4 +184,26 @@ pub fn server_log_limits() -> Result<ServerLogLimits, String> {
         return Err("server log byte limits must not exceed IMMORTAL_SERVER_LOG_MAX_BYTES".into());
     }
     Ok(limits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loki_replaces_s3_as_the_archive_destination() {
+        let stream = |enabled, loki_enabled| {
+            LogArchiveConfig {
+                enabled,
+                loki_enabled,
+                shards: 32,
+                max_records_per_shard: 1,
+            }
+            .stream()
+        };
+        assert_eq!(stream(false, false), None);
+        assert_eq!(stream(true, false), Some(log_archiver::S3_STREAM));
+        assert_eq!(stream(false, true), Some(log_archiver::LOKI_STREAM));
+        assert_eq!(stream(true, true), Some(log_archiver::LOKI_STREAM));
+    }
 }

@@ -3,7 +3,7 @@ use crate::history::{get_blob_raw, Status as Status2};
 use crate::history_metadata::{Scope, WorkflowHistoryMetadata, WorkflowHistoryMetadataVersion};
 use crate::state::AppState;
 use crate::utils::log::{
-    delete_workflow_logs_from_s3, fetch_log_history_from_redis, fetch_workflow_logs_from_s3,
+    delete_archived_workflow_logs, fetch_archived_workflow_logs, fetch_log_history_from_redis,
     ARCHIVE_DELETE_PENDING_KEY,
 };
 use redis::AsyncCommands;
@@ -164,7 +164,7 @@ pub async fn delete_history(
         .await
     {
         Ok(_history) => {
-            if let Err(e) = delete_workflow_logs_from_s3(&workflow_id.to_string()).await {
+            if let Err(e) = delete_archived_workflow_logs(&workflow_id.to_string()).await {
                 tracing::error!(
                     "workflow history was deleted from Redis but archive deletion failed: {e:#}"
                 );
@@ -453,7 +453,7 @@ pub async fn get_logs_v2(
     let cursor_order = cursor
         .as_ref()
         .map(|cursor| (cursor.emitted_at.as_str(), cursor.event_id.as_str()));
-    let cold = match fetch_workflow_logs_from_s3(
+    let cold = match fetch_archived_workflow_logs(
         &workflow.workflow_id,
         limit + 1,
         cursor_order,
@@ -464,7 +464,7 @@ pub async fn get_logs_v2(
     {
         Ok(logs) => logs,
         Err(error) => {
-            tracing::warn!("S3 archive read failed; returning available hot logs: {error:#}");
+            tracing::warn!("log archive read failed; returning available hot logs: {error:#}");
             vec![]
         }
     };

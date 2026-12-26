@@ -6,8 +6,8 @@ engine choice is deferred and tier 1 ships without one. **Answers D5** from
 
 **Date:** 2026-12-04
 
-**Decides for:** `docs/auth-plan.md` §9 and §16, the UI repository, `.gitlab-ci.yml`, and the
-`Dockerfile`.
+**Decides for:** `docs/auth-plan.md` §9 and §16, `docs/authorization-plan.md` (whose tier-2 gate
+is D8's, below, not its own), the UI repository, `.gitlab-ci.yml`, and the `Dockerfile`.
 
 ## Why this record exists
 
@@ -68,14 +68,19 @@ not buy them.
 - **Until `authorize()` exists, tier 2 is not safe to turn on.** With authentication installed and
   no authorization, any caller holding a valid token from the configured issuer can reach every
   route, destructive ones included. That is correct in tier 1, where admin is the point, and wrong
-  in tier 2, where the IdP's whole user directory would gain it. Tier 2 must not be documented as
-  available before §9 lands.
+  in tier 2, where the IdP's whole user directory would gain it. The full condition for
+  recommending tier 2 is the gate bullet below.
 - **Two planes are still outside the layer.** engine.io is served at `/socket.io`, registered
   outside the `/api` nest, so websocket traffic — which streams history and logs — passes through
   no verifier. The gRPC worker plane on 10000 has only mTLS, which is decision 0001's D7. Neither
   is a regression; both were unauthenticated before. Neither is closed by admin mode.
-- Tier 2 is the recommended default for self-hosted operators who have an IdP. It should be
-  documented as such rather than presented as an advanced option.
+- **The tier-2 recommendation is gated, and this is where the gate lives.** Tier 2 becomes the
+  documented default for self-hosted operators who have an IdP only once *both* hold: the
+  authorization layer of [`authorization-plan.md`](../authorization-plan.md) has shipped through its
+  P2, **and** the socket plane is closed (that plan's §8) — because until it is, `/socket.io` serves
+  history, logs and metrics to anyone who can open a connection, whatever their role — **and** D7
+  below is answered, because anything reaching port 10000 performs the same mutations unauthorized.
+  Until then tier 2 is a configuration that works, not a configuration to recommend.
 - Tier 3 carries two stores with independent failure modes: workflow state in Redis, identity in
   SQL. A restore has to consider both, and a user restored without their workflows — or the reverse
   — is a state neither store validates.

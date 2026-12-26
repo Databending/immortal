@@ -1,3 +1,4 @@
+use crate::loki::{LokiClient, PushError};
 use anyhow::{bail, Context, Result};
 use chrono::{Datelike, Timelike, Utc};
 use flate2::{write::GzEncoder, Compression};
@@ -14,25 +15,85 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use uuid::Uuid;
 
-const GROUP: &str = "immortal-s3-archiver-v1";
+/// Each destination has its own stream family. New logs go to only one of them; keeping them
+/// apart lets the old queue drain to its own store after an operator switches.
+pub const S3_STREAM: &str = "archive";
+pub const LOKI_STREAM: &str = "loki";
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static LOKI_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub fn is_running() -> bool {
     RUNNING.load(Ordering::Acquire)
 }
 
-struct RunningGuard;
+pub fn is_loki_running() -> bool {
+    LOKI_RUNNING.load(Ordering::Acquire)
+}
+
+struct RunningGuard(&'static AtomicBool);
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        RUNNING.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+enum Sink {
+    S3 { bucket: Box<Bucket>, prefix: String },
+    Loki(LokiClient),
+}
+
+impl Sink {
+    fn s3_from_env() -> Result<Self> {
+        let bucket_name = std::env::var("IMMORTAL_LOG_S3_BUCKET")
+            .context("IMMORTAL_LOG_S3_BUCKET is required")?;
+        let region: Region = std::env::var("IMMORTAL_LOG_S3_REGION")
+            .unwrap_or_else(|_| "us-east-1".into())
+            .parse()
+            .context("IMMORTAL_LOG_S3_REGION is invalid")?;
+        let credentials = Credentials::default().context("unable to load S3 credentials")?;
+        Ok(Self::S3 {
+            bucket: Bucket::new(&bucket_name, region, credentials)
+                .context("unable to create S3 bucket client")?,
+            prefix: std::env::var("IMMORTAL_LOG_S3_PREFIX")
+                .unwrap_or_else(|_| "raw/v1".into())
+                .trim_matches('/')
+                .into(),
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::S3 { .. } => "S3",
+            Self::Loki(_) => "Loki",
+        }
+    }
+
+    fn stream(&self) -> &'static str {
+        match self {
+            Self::S3 { .. } => S3_STREAM,
+            Self::Loki(_) => LOKI_STREAM,
+        }
+    }
+
+    fn group(&self) -> &'static str {
+        match self {
+            Self::S3 { .. } => "immortal-s3-archiver-v1",
+            Self::Loki(_) => "immortal-loki-shipper-v1",
+        }
+    }
+
+    fn running(&self) -> &'static AtomicBool {
+        match self {
+            Self::S3 { .. } => &RUNNING,
+            Self::Loki(_) => &LOKI_RUNNING,
+        }
     }
 }
 
 struct Config {
     redis_url: String,
-    bucket: Box<Bucket>,
-    prefix: String,
+    sink: Sink,
     shards: usize,
     batch_records: usize,
     batch_bytes: usize,
@@ -41,23 +102,11 @@ struct Config {
 }
 
 impl Config {
-    fn from_env(redis_url: String) -> Result<Self> {
-        let bucket_name = std::env::var("IMMORTAL_LOG_S3_BUCKET")
-            .context("IMMORTAL_LOG_S3_BUCKET is required")?;
-        let region: Region = std::env::var("IMMORTAL_LOG_S3_REGION")
-            .unwrap_or_else(|_| "us-east-1".into())
-            .parse()
-            .context("IMMORTAL_LOG_S3_REGION is invalid")?;
-        let credentials = Credentials::default().context("unable to load S3 credentials")?;
+    fn from_env(redis_url: String, sink: Sink) -> Result<Self> {
         let shards = positive_env("IMMORTAL_LOG_ARCHIVE_SHARDS", 32)?;
         Ok(Self {
             redis_url,
-            bucket: Bucket::new(&bucket_name, region, credentials)
-                .context("unable to create S3 bucket client")?,
-            prefix: std::env::var("IMMORTAL_LOG_S3_PREFIX")
-                .unwrap_or_else(|_| "raw/v1".into())
-                .trim_matches('/')
-                .into(),
+            sink,
             shards,
             batch_records: positive_env("IMMORTAL_LOG_ARCHIVE_BATCH_RECORDS", 256)?,
             batch_bytes: positive_env("IMMORTAL_LOG_ARCHIVE_BATCH_BYTES", 8 * 1024 * 1024)?,
@@ -99,8 +148,8 @@ fn positive_env(name: &str, default: usize) -> Result<usize> {
     Ok(value)
 }
 
-fn archive_key(shards: usize, shard: usize) -> String {
-    format!("immortal:logs:archive:v1-s{shards}:{{{shard:02}}}")
+pub fn archive_key(stream: &str, shards: usize, shard: usize) -> String {
+    format!("immortal:logs:{stream}:v1-s{shards}:{{{shard:02}}}")
 }
 
 fn invalid_key() -> &'static str {
@@ -131,8 +180,81 @@ fn object_key(
     )
 }
 
+/// Acknowledge entries whose destination has them, then drop them from the handoff stream.
+///
+/// Archive streams are a durable handoff, not a second long-term log store. Deleting only after
+/// XACK ensures a pending entry remains reclaimable until its copy is durable.
+async fn settle(
+    connection: &mut redis::aio::MultiplexedConnection,
+    stream: &str,
+    group: &str,
+    ids: &[&str],
+) -> Result<()> {
+    let _: usize = connection.xack(stream, group, ids).await?;
+    let _: usize = redis::cmd("XDEL")
+        .arg(stream)
+        .arg(ids)
+        .query_async(connection)
+        .await?;
+    Ok(())
+}
+
+/// Push a batch, returning the entries Loki refused outright together with its reason.
+///
+/// Loki refuses a whole request over one bad entry (too old, line too long) while possibly
+/// storing the others, so a refused batch is retried one entry at a time. Without that, a single
+/// entry would block its shard forever. Repeats are harmless: Loki drops an identical line at an
+/// identical timestamp, and readers deduplicate by `event_id`.
+async fn push_to_loki(
+    loki: &LokiClient,
+    entries: &[(String, String)],
+) -> Result<Vec<(String, String)>> {
+    let payloads: Vec<&str> = entries.iter().map(|(_, payload)| payload.as_str()).collect();
+    match loki.push(&payloads).await {
+        Ok(()) => return Ok(vec![]),
+        Err(PushError::Retryable(error)) => return Err(error),
+        Err(PushError::Rejected(_)) => {}
+    }
+    let mut refused = Vec::new();
+    for (id, payload) in entries {
+        match loki.push(&[payload]).await {
+            Ok(()) => {}
+            Err(PushError::Retryable(error)) => return Err(error),
+            Err(PushError::Rejected(reason)) => refused.push((id.clone(), reason)),
+        }
+    }
+    Ok(refused)
+}
+
+async fn ship_to_loki(
+    loki: &LokiClient,
+    group: &str,
+    connection: &mut redis::aio::MultiplexedConnection,
+    stream: &str,
+    entries: Vec<(String, String)>,
+) -> Result<()> {
+    let refused: HashMap<_, _> = push_to_loki(loki, &entries).await?.into_iter().collect();
+    for (id, payload) in &entries {
+        if let Some(reason) = refused.get(id) {
+            tracing::warn!("Loki refused log entry {id} from {stream}: {reason}");
+            dead_letter(connection, stream, group, id, payload, reason).await?;
+        }
+    }
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .filter(|id| !refused.contains_key(*id))
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    settle(connection, stream, group, &ids).await
+}
+
 async fn archive_workflow(
     config: &Config,
+    bucket: &Bucket,
+    prefix: &str,
     connection: &mut redis::aio::MultiplexedConnection,
     stream: &str,
     entries: Vec<(String, String)>,
@@ -154,7 +276,7 @@ async fn archive_workflow(
     }
     let body = gzip.finish()?;
     let key = object_key(
-        &config.prefix,
+        prefix,
         &workflow_id,
         &entries[0].0,
         &entries.last().expect("nonempty").0,
@@ -163,9 +285,7 @@ async fn archive_workflow(
     );
     let response = tokio::time::timeout(
         config.request_timeout,
-        config
-            .bucket
-            .put_object_with_content_type(&key, &body, "application/gzip"),
+        bucket.put_object_with_content_type(&key, &body, "application/gzip"),
     )
     .await
     .context("S3 PutObject timed out")??;
@@ -173,24 +293,17 @@ async fn archive_workflow(
         bail!("S3 PutObject returned {}", response.status_code());
     }
     let ids: Vec<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
-    let _: usize = connection.xack(stream, GROUP, &ids).await?;
-    // Archive streams are a durable handoff, not a second long-term log store. Deleting only
-    // after XACK ensures a pending entry remains reclaimable until its S3 segment is durable.
-    let _: usize = redis::cmd("XDEL")
-        .arg(stream)
-        .arg(&ids)
-        .query_async(connection)
-        .await?;
-    Ok(())
+    settle(connection, stream, config.sink.group(), &ids).await
 }
 
 async fn dead_letter(
     connection: &mut redis::aio::MultiplexedConnection,
     stream: &str,
-    entry: &StreamId,
+    group: &str,
+    id: &str,
+    raw: &str,
     reason: &str,
 ) -> Result<()> {
-    let raw = format!("{:?}", entry.map);
     connection
         .xadd_maxlen::<_, &str, &str, _, ()>(
             invalid_key(),
@@ -198,19 +311,13 @@ async fn dead_letter(
             "*",
             &[
                 ("source_stream", stream),
-                ("source_id", &entry.id),
+                ("source_id", id),
                 ("reason", reason),
-                ("entry", &raw),
+                ("entry", raw),
             ],
         )
         .await?;
-    let _: usize = connection.xack(stream, GROUP, &[entry.id.as_str()]).await?;
-    let _: usize = redis::cmd("XDEL")
-        .arg(stream)
-        .arg(&entry.id)
-        .query_async(connection)
-        .await?;
-    Ok(())
+    settle(connection, stream, group, &[id]).await
 }
 
 async fn archive_entries(
@@ -219,27 +326,42 @@ async fn archive_entries(
     stream: &str,
     entries: impl IntoIterator<Item = StreamId>,
 ) -> Result<()> {
-    let mut workflows: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let group = config.sink.group();
+    let mut valid = Vec::new();
     for entry in entries {
         let Some(payload) = payload(&entry) else {
-            dead_letter(connection, stream, &entry, "missing payload").await?;
+            let raw = format!("{:?}", entry.map);
+            dead_letter(connection, stream, group, &entry.id, &raw, "missing payload").await?;
             continue;
         };
         let workflow = serde_json::from_str::<JsonValue>(&payload)
             .ok()
             .and_then(|value| value.get("workflow_id")?.as_str().map(str::to_owned));
         if let Some(workflow) = workflow {
-            workflows
-                .entry(workflow)
-                .or_default()
-                .push((entry.id, payload));
+            valid.push((workflow, (entry.id, payload)));
         } else {
-            dead_letter(connection, stream, &entry, "invalid archive envelope").await?;
+            let raw = format!("{:?}", entry.map);
+            dead_letter(connection, stream, group, &entry.id, &raw, "invalid archive envelope")
+                .await?;
         }
     }
-    for (_, entries) in workflows {
-        for chunk in partition_entries(entries, config.batch_records, config.batch_bytes) {
-            archive_workflow(config, connection, stream, chunk).await?;
+    match &config.sink {
+        Sink::S3 { bucket, prefix } => {
+            let mut workflows: HashMap<String, Vec<(String, String)>> = HashMap::new();
+            for (workflow, entry) in valid {
+                workflows.entry(workflow).or_default().push(entry);
+            }
+            for (_, entries) in workflows {
+                for chunk in partition_entries(entries, config.batch_records, config.batch_bytes) {
+                    archive_workflow(config, bucket, prefix, connection, stream, chunk).await?;
+                }
+            }
+        }
+        Sink::Loki(loki) => {
+            let entries = valid.into_iter().map(|(_, entry)| entry).collect();
+            for chunk in partition_entries(entries, config.batch_records, config.batch_bytes) {
+                ship_to_loki(loki, group, connection, stream, chunk).await?;
+            }
         }
     }
     Ok(())
@@ -282,11 +404,12 @@ async fn run_shard(
     shard: usize,
     consumer: &str,
 ) -> Result<()> {
-    let stream = archive_key(config.shards, shard);
+    let group = config.sink.group();
+    let stream = archive_key(config.sink.stream(), config.shards, shard);
     let create: redis::RedisResult<()> = redis::cmd("XGROUP")
         .arg("CREATE")
         .arg(&stream)
-        .arg(GROUP)
+        .arg(group)
         .arg("0")
         .arg("MKSTREAM")
         .query_async(connection)
@@ -299,7 +422,7 @@ async fn run_shard(
     let reclaimed: StreamAutoClaimReply = connection
         .xautoclaim_options(
             &stream,
-            GROUP,
+            group,
             consumer,
             config.claim_idle_ms,
             "0-0",
@@ -309,7 +432,7 @@ async fn run_shard(
     archive_entries(config, connection, &stream, reclaimed.claimed).await?;
 
     let options = StreamReadOptions::default()
-        .group(GROUP, consumer)
+        .group(group, consumer)
         .count(config.batch_records)
         .block(1_000);
     let reply: StreamReadReply = connection
@@ -330,6 +453,7 @@ async fn run_shard_forever(
     shard: usize,
     consumer: String,
 ) {
+    let sink = config.sink.name();
     let mut failures = 0u32;
     loop {
         let mut connection = match client.get_multiplexed_async_connection().await {
@@ -337,7 +461,7 @@ async fn run_shard_forever(
             Err(error) => {
                 failures = failures.saturating_add(1);
                 let delay = retry_delay(failures, rand::random_range(0..=250));
-                tracing::error!("archive shard {shard} Redis connect failed: {error:#}; retrying in {delay:?}");
+                tracing::error!("{sink} archive shard {shard} Redis connect failed: {error:#}; retrying in {delay:?}");
                 tokio::time::sleep(delay).await;
                 continue;
             }
@@ -348,7 +472,7 @@ async fn run_shard_forever(
                 Err(error) => {
                     failures = failures.saturating_add(1);
                     let delay = retry_delay(failures, rand::random_range(0..=250));
-                    tracing::error!("archive shard {shard} failed: {error:#}; reconnecting in {delay:?}");
+                    tracing::error!("{sink} archive shard {shard} failed: {error:#}; reconnecting in {delay:?}");
                     tokio::time::sleep(delay).await;
                     break;
                 }
@@ -358,7 +482,7 @@ async fn run_shard_forever(
 }
 
 /// Independently supervised archive consumer that runs inside the server process. It owns no
-/// server request state: Redis and S3 stalls remain isolated to these shard tasks.
+/// server request state: Redis, S3 and Loki stalls remain isolated to these shard tasks.
 #[derive(Clone)]
 pub struct LogArchiverService {
     config: Arc<Config>,
@@ -368,7 +492,17 @@ pub struct LogArchiverService {
 
 impl LogArchiverService {
     pub fn from_env(redis_url: String) -> Result<Self> {
-        let config = Arc::new(Config::from_env(redis_url)?);
+        Self::new(redis_url, Sink::s3_from_env()?)
+    }
+
+    pub fn loki_from_env(redis_url: String) -> Result<Self> {
+        let loki = crate::loki::client()?
+            .context("IMMORTAL_LOG_LOKI_URL is required when IMMORTAL_LOG_LOKI_ENABLED is set")?;
+        Self::new(redis_url, Sink::Loki(loki.clone()))
+    }
+
+    fn new(redis_url: String, sink: Sink) -> Result<Self> {
+        let config = Arc::new(Config::from_env(redis_url, sink)?);
         let client = redis::Client::open(config.redis_url.clone())?;
         let consumer = std::env::var("IMMORTAL_LOG_ARCHIVER_ID")
             .unwrap_or_else(|_| Uuid::new_v4().to_string());
@@ -380,8 +514,9 @@ impl LogArchiverService {
     }
 
     pub async fn run(self) -> Result<()> {
-        RUNNING.store(true, Ordering::Release);
-        let _running_guard = RunningGuard;
+        let running = self.config.sink.running();
+        running.store(true, Ordering::Release);
+        let _running_guard = RunningGuard(running);
         let mut tasks = tokio::task::JoinSet::new();
         for shard in 0..self.config.shards {
             tasks.spawn(run_shard_forever(
@@ -407,8 +542,9 @@ mod tests {
 
     #[test]
     fn archive_stream_keys_are_fixed_and_hash_tagged() {
-        assert_eq!(archive_key(32, 0), "immortal:logs:archive:v1-s32:{00}");
-        assert_eq!(archive_key(32, 31), "immortal:logs:archive:v1-s32:{31}");
+        assert_eq!(archive_key(S3_STREAM, 32, 0), "immortal:logs:archive:v1-s32:{00}");
+        assert_eq!(archive_key(S3_STREAM, 32, 31), "immortal:logs:archive:v1-s32:{31}");
+        assert_eq!(archive_key(LOKI_STREAM, 32, 0), "immortal:logs:loki:v1-s32:{00}");
     }
 
     #[test]
@@ -464,6 +600,25 @@ mod tests {
         assert_eq!(retry_delay(1, 0), Duration::from_millis(250));
         assert_eq!(retry_delay(2, 250), Duration::from_millis(750));
         assert!(retry_delay(100, 250) <= Duration::from_millis(30_250));
+    }
+
+    #[tokio::test]
+    async fn one_refused_entry_does_not_hold_back_the_rest_of_a_loki_batch() {
+        use crate::loki::tests::{envelope, FakeLoki};
+        let fake = FakeLoki::default();
+        let loki = fake.start().await;
+        let entries: Vec<_> = ["good-1", "poison", "good-2"]
+            .iter()
+            .map(|id| (id.to_string(), envelope("wf", id, 1)))
+            .collect();
+        let refused = push_to_loki(&loki, &entries).await.unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, "poison");
+        assert_eq!(fake.lines.lock().unwrap().len(), 2);
+
+        // An outage keeps the whole batch pending instead of dead-lettering it.
+        *fake.fail_with.lock().unwrap() = Some(reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(push_to_loki(&loki, &entries).await.is_err());
     }
 
     #[test]

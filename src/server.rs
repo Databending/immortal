@@ -146,6 +146,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let log_archiver = archiver_enabled
         .then(|| immortal::log_archiver::LogArchiverService::from_env(redis_url.clone()))
         .transpose()?;
+    let loki_shipper = loki_is_archive()
+        .then(|| immortal::log_archiver::LogArchiverService::loki_from_env(redis_url.clone()))
+        .transpose()?;
     // let (tx, _rx) = broadcast::channel(100);
 
     // let log_streams = Arc::new(Mutex::new(HashMap::new()));
@@ -165,11 +168,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     } else if LOG_ARCHIVE_CONFIG
         .get()
-        .is_some_and(|config| config.enabled)
+        .is_some_and(|config| config.enabled && !config.loki_enabled)
     {
         warn!(
             "Log archive production is enabled while the in-process archiver is disabled; Redis archive streams will grow to their configured safety ceiling"
         );
+    }
+
+    if let Some(loki_shipper) = loki_shipper {
+        info!("Loki is the log archive; new logs are not sent to S3. Starting in-process Loki log shipper");
+        tokio::spawn(async move {
+            loop {
+                if let Err(error) = loki_shipper.clone().run().await {
+                    error!("In-process Loki log shipper stopped: {error:#}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                warn!("Restarting in-process Loki log shipper");
+            }
+        });
     }
 
     let kube_client = KubeClient::try_default().await?;
